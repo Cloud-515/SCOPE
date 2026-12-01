@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from .alarms import AlarmThrottle
 from scope.config import (Calibration, Recipe, Station, calibration_to_dict,
                           compile_plan, step_view_ids)
 from scope.cycle import CycleConfig, PresenceDetector, PreRollBuffer
@@ -40,6 +41,7 @@ from scope.multiview import ViewStepEvidence, fuse_step
 from scope.pipeline import PipelineConfig, ScopePipeline
 from scope.recording import ClipConfig, ClipRecorder
 from scope.runtime import redact_url
+from scope.thumbs import ThumbnailWriter, crop_for_quads, transform_quads
 
 KEY_TO_STEP = {"corners": Step.CORNERS, "edges": Step.EDGES,
                "weld": Step.WELD, "vacuum": Step.VACUUM}
@@ -536,6 +538,26 @@ class DetectEngine(QThread):
         rec_cfg = self.app_cfg.get("records") or {}
         self._records_operator = str(rec_cfg.get("operator") or "").strip()
         self._records_shift = str(rec_cfg.get("shift") or "").strip()
+        # ---- 工步确认帧缩略图（默认关闭；不参与判定） ----
+        thumb_cfg = dict(rec_cfg.get("thumbnails") or {})
+        self._thumb_enabled = bool(thumb_cfg.get("enabled", False))
+        self._thumb_step_px = max(80, int(thumb_cfg.get("step_px", 200) or 200))
+        self._thumb_item_px = max(64, int(thumb_cfg.get("item_px", 160) or 160))
+        self._thumb_quality = max(40, min(95, int(thumb_cfg.get("quality", 80) or 80)))
+        self._thumb_max = max(1, int(thumb_cfg.get("max_per_cycle", 40) or 40))
+        self._thumb_ng_full = bool(thumb_cfg.get("ng_full_frame", True))
+        self._thumb_writer = (ThumbnailWriter(log=self.logLine.emit)
+                              if self._thumb_enabled else None)
+        self._thumbs_taken: set[str] = set()
+        self._step_thumbs: dict[str, dict] = {}
+        self._step_defs = {str(s.id): s for s in recipe.steps}
+        # ---- 报警冷却（默认 0=关闭；只影响提示/记录合并，不影响判定） ----
+        alarm_cfg = self.app_cfg.get("alarm") or {}
+        self._alarm_throttle = AlarmThrottle(
+            cooldown_s=float(alarm_cfg.get("cooldown_s", 0.0) or 0.0),
+            repeat_notice_s=float(alarm_cfg.get("repeat_notice_s", 30.0) or 0.0),
+            critical_bypass=bool(alarm_cfg.get("critical_bypass", True)))
+        self._alarm_entries: dict[str, dict] = {}
         self._cycle_operator = ""
         self._cycle_shift = ""
         try:
@@ -1249,9 +1271,11 @@ class DetectEngine(QThread):
             presence = (self._presence.update(detected.get("rect"))
                         if self._presence is not None else None)
             self._maybe_trigger(pipe, presence, t_frame)
-            snap = self._snapshot(pipe, detected, track_res, idx, t_frame,
-                                  view_results=view_results if multi_view else None,
-                                  global_state=state if multi_view else None)
+            snap = self._snapshot(
+                pipe, detected, track_res, idx, t_frame,
+                view_results=view_results if multi_view else None,
+                global_state=state if multi_view else None,
+                frames=(frames if multi_view else {pipe.primary_id: frame}))
             # 界面还没取走上一次结果时跳过绘制（省 10~25ms/帧），此时沿用上一帧画面，
             # 保证交给界面的快照始终带图，不会出现“状态在动、画面空了”。
             skip_render = self._skip_render_when_busy and self.slot.has_pending()
@@ -1353,6 +1377,12 @@ class DetectEngine(QThread):
                 _rec.shutdown()
             except Exception:
                 pass
+        writer = getattr(self, "_thumb_writer", None)
+        if writer is not None:
+            try:
+                writer.shutdown()
+            except Exception:
+                pass
         t0 = float(getattr(self, "_run_t0", 0.0) or time.perf_counter())
         frames = int(getattr(self, "_run_frames", 0))
         elapsed = max(0.0, time.perf_counter() - t0)
@@ -1414,7 +1444,7 @@ class DetectEngine(QThread):
     # ------------------------------------------------------------ 快照组装
     def _snapshot(self, pipe: EnginePipeline, detected: dict, track_res,
                   idx: int, t: float, view_results: dict | None = None,
-                  global_state=None) -> LiveSnapshot:
+                  global_state=None, frames: dict | None = None) -> LiveSnapshot:
         state = global_state if global_state is not None else detected["state"]
         rows = getattr(state, "rows", None)
         if rows is not None:
@@ -1424,6 +1454,7 @@ class DetectEngine(QThread):
         self._last_state = state
         self._last_steps = steps
         self._ensure_cycle(state, steps, pipe, view_results)
+        self._capture_thumbs(pipe, steps, frames, float(state.time))
         if self._cycle_active and view_results and not self._cycle_emitted:
             lost = self._required_lost(pipe, view_results)
             if lost:
@@ -1447,7 +1478,8 @@ class DetectEngine(QThread):
                     self._alarmed.add(("late", view.id))
                     self._emit_alarm("warning", "step_over",
                                      f"{view.name} 超时，已按容差放行；"
-                                     f"仍可补做，后续工步继续", state.time)
+                                     f"仍可补做，后续工步继续", state.time,
+                                     key=f"step_over:{view.id}")
                 continue
             if (view.status == "ing" and not view.forced and view.timeout_s > 0
                     and view.elapsed > view.timeout_s
@@ -1455,12 +1487,14 @@ class DetectEngine(QThread):
                 self._alarmed.add(("over", view.id))
                 self._emit_alarm("warning", "step_over",
                                  f"{view.name} 已用时 {view.elapsed:.0f}s，"
-                                 f"超过设定 {view.timeout_s:.0f}s", state.time)
+                                 f"超过设定 {view.timeout_s:.0f}s", state.time,
+                                 key=f"step_over:{view.id}")
             if view.tolerated and ("ng", view.id) not in self._alarmed:
                 self._alarmed.add(("ng", view.id))
                 self._emit_alarm("warning", "tolerance_ng",
                                  f"{view.name} 容差到期仍未完成，已记 NG；"
-                                 f"整轮检测继续", state.time)
+                                 f"整轮检测继续", state.time,
+                                 key=f"tolerance_ng:{view.id}")
         limit = float(getattr(self.station.policy, "cycle_timeout_s", 0.0) or 0.0)
         if (limit > 0 and state.cycle_time > limit
                 and not self._cycle_over_alarmed):
@@ -1662,6 +1696,71 @@ class DetectEngine(QThread):
         self._maybe_finish_cycle(state)
         return snap
 
+    def _capture_thumbs(self, pipe: EnginePipeline, steps: list[StepView],
+                        frames: dict | None, t: float) -> None:
+        """工步首次 ok/ng/manual 时留一张确认帧；异步写盘，不参与判定。"""
+        if (not self._thumb_enabled or self._thumb_writer is None
+                or not self._record_id or self._clip_root is None
+                or not frames):
+            return
+        for view in steps:
+            if view.id in self._thumbs_taken:
+                continue
+            if len(self._step_thumbs) >= self._thumb_max:
+                break
+            if view.status == "ok":
+                kind = "ok"
+            elif view.status == "ng":
+                kind = "ng"
+            elif bool(view.manual):
+                kind = "manual"
+            else:
+                continue
+            assigned = [str(v) for v in (view.assigned_views or [])
+                        if str(v) in pipe.views]
+            vid = next((v for v in assigned if frames.get(v) is not None),
+                       pipe.primary_id)
+            frame = frames.get(vid)
+            if frame is None:
+                vid = next(iter(frames), pipe.primary_id)
+                frame = frames.get(vid)
+            if frame is None:
+                continue
+            step_def = self._step_defs.get(view.id)
+            refs = list(getattr(step_def, "roi_refs", ()) or ())
+            quads = []
+            cv = self.calib.view(vid)
+            if cv is not None:
+                for ref in refs:
+                    group = cv.group(str(ref))
+                    if group is None:
+                        continue
+                    for roi in getattr(group, "rois", ()) or ():
+                        quad = getattr(roi, "quad", None)
+                        if quad is not None:
+                            quads.append(quad)
+            target = pipe.views.get(vid) or pipe.views.get(pipe.primary_id)
+            engine = getattr(target, "pipe", None) if target is not None else None
+            matrix = (engine.tracker.ref_to_frame_matrix()
+                      if engine is not None else np.eye(3))
+            warped = transform_quads(quads, matrix)
+            if kind == "ng" and self._thumb_ng_full:
+                crop, mode = frame, "full"
+            else:
+                crop, mode = crop_for_quads(frame, warped, margin=0.2)
+            px = self._thumb_step_px if mode == "roi" else max(self._thumb_step_px, 320)
+            day = self._record_id[:8] if len(self._record_id) >= 8 \
+                else datetime.now().strftime("%Y%m%d")
+            rel = f"{day}/{self._record_id}.thumbs/{view.id}.jpg"
+            if not self._thumb_writer.submit(self._clip_root / rel, crop,
+                                             px, self._thumb_quality):
+                continue
+            self._step_thumbs[view.id] = {
+                "thumb": rel, "thumb_t": round(float(t), 3),
+                "thumb_kind": kind, "thumb_fallback": mode,
+            }
+            self._thumbs_taken.add(view.id)
+
     # ------------------------------------------------------ 本轮记录（旁路）
     def _reset_cycle(self) -> None:
         self._cycle_active = False
@@ -1677,6 +1776,10 @@ class DetectEngine(QThread):
         self._cycle_over_alarmed = False
         self._last_state = None
         self._last_steps = []
+        self._thumbs_taken = set()
+        self._step_thumbs = {}
+        self._alarm_throttle.reset()
+        self._alarm_entries = {}
         self._view_evidence = {}
         self._last_view_canvases = {}
         self._start_wait_since = None
@@ -2023,12 +2126,23 @@ class DetectEngine(QThread):
         self._on_clip_event_view(str(getattr(self.pipe, "primary_id", "")),
                                  event)
 
-    def _emit_alarm(self, level: str, kind: str, text: str, t: float) -> None:
+    def _emit_alarm(self, level: str, kind: str, text: str, t: float,
+                    key: str = "") -> None:
+        key = str(key or kind)
+        allow, repeat = self._alarm_throttle.allow(key, float(t), level)
+        if not allow:
+            entry = self._alarm_entries.get(key)
+            if entry is not None:
+                entry["repeat"] = int(repeat)
+                entry["last_t"] = round(float(t), 3)
+            return
         entry = {
             "t": round(float(t), 3),
             "t_rel": round(max(0.0, float(t) - self._cycle_t0), 3),
             "level": str(level), "kind": str(kind), "text": str(text),
+            "repeat": int(repeat),
         }
+        self._alarm_entries[key] = entry
         if self._cycle_active:
             self._cycle_alarms.append(entry)
         self.alarm.emit(level, text)
@@ -2137,7 +2251,7 @@ class DetectEngine(QThread):
                 required_total += 1
             if view.enabled:
                 steps_total += 1
-            steps.append({
+            step_row = {
                 "id": view.id, "name": view.name, "detector": view.detector,
                 "status": view.status, "progress": round(float(view.progress), 4),
                 "detail": view.detail, "timeout_s": float(view.timeout_s),
@@ -2155,7 +2269,11 @@ class DetectEngine(QThread):
                 "fusion": str(getattr(view, "fusion", "primary") or "primary"),
                 "assigned_views": list(getattr(view, "assigned_views", []) or []),
                 "view_evidence": dict(getattr(view, "view_evidence", {}) or {}),
-            })
+            }
+            thumb = self._step_thumbs.get(view.id)
+            if thumb:
+                step_row.update(thumb)
+            steps.append(step_row)
         cycle_time = float(state.cycle_time or 0.0)
         if cycle_time <= 0:
             cycle_time = max(0.0, float(state.time) - t0)

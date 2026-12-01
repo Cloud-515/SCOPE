@@ -422,13 +422,20 @@ class RecordStore(QObject):
                     return candidate
         return None
 
+    def _thumbs_dir(self, record_id: str) -> Path | None:
+        """一条记录的确认帧目录：<日期>/<记录ID>.thumbs。"""
+        detail = self.detail_path(record_id)
+        if detail is None:
+            return None
+        return Path(str(detail.with_suffix("")) + ".thumbs")
+
     def record_files(self, record_id: str) -> dict:
         """返回一条记录的详情、信号、录像、录像旁车路径。"""
         rid = str(record_id or "")
         detail = self.detail_path(rid)
         data = self.get(rid) or {}
         out = {"detail": detail, "signals": None, "video": None,
-               "video_meta": None, "videos": []}
+               "video_meta": None, "videos": [], "thumbs": []}
         sig_rel = str(data.get("signals_file") or "")
         if sig_rel:
             out["signals"] = self._safe_path(sig_rel)
@@ -462,6 +469,12 @@ class RecordStore(QObject):
         if videos:
             out["video"] = videos[0]["file"]
             out["video_meta"] = videos[0]["meta"]
+        thumbs_dir = self._thumbs_dir(rid)
+        if thumbs_dir is not None and thumbs_dir.is_dir():
+            try:
+                out["thumbs"] = sorted(thumbs_dir.glob("*.jpg"))
+            except OSError:
+                pass
         return out
 
     def cleanup_stale_parts(self, hours: float = 6.0) -> int:
@@ -621,6 +634,15 @@ class RecordStore(QObject):
                 if sig is not None and sig.is_file():
                     items.append((sig, f"records/{rid}.csv", "signals", rid,
                                   zipfile.ZIP_DEFLATED))
+            thumbs = self._thumbs_dir(rid)
+            if thumbs is not None and thumbs.is_dir():
+                try:
+                    for thumb in sorted(thumbs.glob("*.jpg")):
+                        items.append((thumb,
+                                      f"records/{rid}.thumbs/{thumb.name}",
+                                      "thumb", rid, zipfile.ZIP_DEFLATED))
+                except OSError:
+                    pass
             if not include_video:
                 continue
             entries = self._video_entries(row, detail_data)
@@ -700,6 +722,8 @@ class RecordStore(QObject):
                     "record_count": len({item[3] for item in items
                                          if item[2] == "detail"}),
                     "video_count": videos,
+                    "thumb_count": sum(1 for item in items
+                                       if item[2] == "thumb"),
                     "file_count": len(manifest_files),
                     "total_bytes": total_bytes,
                     "files": manifest_files,
@@ -817,6 +841,13 @@ class RecordStore(QObject):
             add(stem.with_suffix(".mp4"))
             add(stem.with_suffix(".video.json"))
             add(Path(str(stem) + ".mp4.part"))
+            thumbs = self._thumbs_dir(rid)
+            if thumbs is not None and thumbs.is_dir():
+                try:
+                    for thumb in thumbs.glob("*.jpg"):
+                        add(thumb)
+                except OSError:
+                    pass
         if len(rid) >= 8 and rid[:8].isdigit():
             folder = self.root / rid[:8]
             for suffix in (".json", ".csv", ".mp4", ".video.json", ".mp4.part"):
@@ -942,7 +973,7 @@ class RecordStore(QObject):
         if policy not in ("skip", "overwrite", "new"):
             policy = "skip"
         stats = {"ok": False, "imported": 0, "skipped": 0,
-                 "overwritten": 0, "renamed": 0, "videos": 0,
+                 "overwritten": 0, "renamed": 0, "videos": 0, "thumbs": 0,
                  "errors": [], "date_min": "", "date_max": ""}
         days: set[str] = set()
         try:
@@ -1027,6 +1058,10 @@ class RecordStore(QObject):
                         else datetime.now().strftime("%Y%m%d")
                 sig_arc = self._member_name(names, rid, "signals")
                 video_members = self._video_members(names, rid, stats["errors"])
+                thumb_prefix = f"records/{rid}.thumbs/"
+                thumb_members = sorted(
+                    n for n in names
+                    if n.startswith(thumb_prefix) and n.endswith(".jpg"))
                 self.root.mkdir(parents=True, exist_ok=True)
                 stage = Path(tempfile.mkdtemp(
                     prefix=".import_", dir=str(self.root)))
@@ -1043,6 +1078,22 @@ class RecordStore(QObject):
                             stats["errors"].append(f"{sig_arc}: 校验和不匹配")
                             continue
                         (stage / "signals.csv").write_bytes(raw_sig)
+                    thumbs_stage = stage / "thumbs"
+                    for thumb_arc in thumb_members:
+                        name = Path(thumb_arc).name
+                        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.jpg", name):
+                            stats["errors"].append(f"{thumb_arc}: 非法文件名")
+                            continue
+                        if sizes.get(thumb_arc, 0) > _MAX_MEMBER_BYTES:
+                            stats["errors"].append(f"{thumb_arc}: 缩略图过大")
+                            continue
+                        raw_thumb = zf.read(thumb_arc)
+                        if not self._check_member_hash(raw_thumb, manifest_files,
+                                                       thumb_arc):
+                            stats["errors"].append(f"{thumb_arc}: 校验和不匹配")
+                            continue
+                        thumbs_stage.mkdir(parents=True, exist_ok=True)
+                        (thumbs_stage / name).write_bytes(raw_thumb)
                     for cam_id, vid_arc, meta_arc in video_members:
                         if sizes.get(vid_arc, 0) > _MAX_MEMBER_BYTES:
                             stats["errors"].append(f"{vid_arc}: 录像文件过大")
@@ -1152,6 +1203,29 @@ class RecordStore(QObject):
                             data["video_status"] = "missing"
                         else:
                             data["video_status"] = "none"
+                    imported_thumbs: set[str] = set()
+                    thumbs_stage = stage / "thumbs"
+                    if thumbs_stage.is_dir():
+                        final_thumbs = Path(
+                            str((folder / f"{new_rid}.json").with_suffix(""))
+                            + ".thumbs")
+                        final_thumbs.mkdir(parents=True, exist_ok=True)
+                        for thumb_src in sorted(thumbs_stage.glob("*.jpg")):
+                            dest = final_thumbs / thumb_src.name
+                            self._move_replace(thumb_src, dest)
+                            new_paths.append(dest)
+                            imported_thumbs.add(thumb_src.name)
+                        stats["thumbs"] += len(imported_thumbs)
+                    for step in (data.get("steps") or []):
+                        if not isinstance(step, dict) or not step.get("thumb"):
+                            continue
+                        name = Path(str(step.get("thumb"))).name
+                        if name in imported_thumbs:
+                            step["thumb"] = f"{day}/{new_rid}.thumbs/{name}"
+                        else:
+                            for key in ("thumb", "thumb_t", "thumb_kind",
+                                        "thumb_fallback"):
+                                step.pop(key, None)
                     data["id"] = new_rid
                     data["schema"] = max(2, int(data.get("schema") or 1))
                     data["imported_at"] = datetime.now().astimezone().isoformat(
@@ -1201,7 +1275,7 @@ class RecordStore(QObject):
                        ctx=None) -> dict:
         """一次导入多个完整数据包；只重建一次索引。"""
         stats = {"ok": False, "imported": 0, "skipped": 0,
-                 "overwritten": 0, "renamed": 0, "videos": 0,
+                 "overwritten": 0, "renamed": 0, "videos": 0, "thumbs": 0,
                  "errors": [], "date_min": "", "date_max": ""}
         items = list(paths or [])
         if not items:
@@ -1220,7 +1294,7 @@ class RecordStore(QObject):
                     f"{Path(path).name}: {one.get('error') or '导入失败'}")
             else:
                 for key in ("imported", "skipped", "overwritten", "renamed",
-                            "videos"):
+                            "videos", "thumbs"):
                     stats[key] += int(one.get(key) or 0)
                 stats["errors"].extend(one.get("errors") or [])
                 dmin, dmax = str(one.get("date_min") or ""), str(one.get("date_max") or "")
@@ -1484,8 +1558,8 @@ class RecordStore(QObject):
         return removed
 
     def storage_stats(self) -> dict:
-        total = clip_bytes = 0
-        records = videos = csvs = 0
+        total = clip_bytes = thumbs_bytes = 0
+        records = videos = csvs = thumbs = 0
         if self.root.exists():
             for dirpath, _dirs, files in os.walk(str(self.root)):
                 for name in files:
@@ -1498,6 +1572,11 @@ class RecordStore(QObject):
                     if name.endswith(".mp4"):
                         videos += 1
                         clip_bytes += size
+                    elif (name.endswith(".jpg")
+                          and any(str(part).endswith(".thumbs")
+                                  for part in Path(dirpath).parts)):
+                        thumbs += 1
+                        thumbs_bytes += size
                     elif name.endswith(".json") and not name.endswith(".video.json"):
                         records += 1
                     elif name.endswith(".csv"):
@@ -1509,6 +1588,7 @@ class RecordStore(QObject):
         except OSError:
             free_gb = disk_gb = 0.0
         return {"records": records, "videos": videos, "csvs": csvs,
+                "thumbs": thumbs, "thumbs_bytes": thumbs_bytes,
                 "bytes": total, "clip_bytes": clip_bytes,
                 "free_gb": free_gb, "disk_gb": disk_gb,
                 "used_gb": total / 1e9}
@@ -1546,6 +1626,17 @@ class RecordStore(QObject):
                 if path.is_file():
                     freed += path.stat().st_size
                     path.unlink()
+            except OSError:
+                pass
+        detail = self._safe_path(row.get("detail"))
+        thumbs = (Path(str(detail.with_suffix("")) + ".thumbs")
+                  if detail is not None else None)
+        if thumbs is not None and thumbs.is_dir():
+            try:
+                for thumb in thumbs.rglob("*"):
+                    if thumb.is_file():
+                        freed += thumb.stat().st_size
+                shutil.rmtree(thumbs, ignore_errors=True)
             except OSError:
                 pass
         return freed
@@ -1662,6 +1753,26 @@ class RecordStore(QObject):
                     freed += size
                 except OSError:
                     pass
+            for sub in list(folder.iterdir()):
+                if not sub.is_dir() or not sub.name.endswith(".thumbs"):
+                    continue
+                stem = sub.name[:-len(".thumbs")]
+                if stem in stems:
+                    continue
+                try:
+                    age = now - sub.stat().st_mtime
+                except OSError:
+                    continue
+                if age <= min_age_s:
+                    continue
+                for thumb in sub.rglob("*"):
+                    if thumb.is_file():
+                        try:
+                            freed += thumb.stat().st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(sub, ignore_errors=True)
+                removed += 1
         self._remove_empty_dirs()
         return {"removed": removed, "freed_bytes": freed}
 

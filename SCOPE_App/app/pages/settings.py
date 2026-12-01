@@ -350,6 +350,12 @@ class SettingsPage(PageBase):
         self.sp_retention_ng.setRange(0, 3650)
         self.sp_retention_ng.setSuffix(" 天")
         self.sp_retention_ng.setSpecialValueText("不自动清理")
+        self.ck_thumbs = QCheckBox("保存工步确认帧")
+        self.sp_thumb_px = QSpinBox()
+        self.sp_thumb_px.setRange(80, 480)
+        self.sp_thumb_px.setSingleStep(20)
+        self.sp_thumb_px.setSuffix(" px")
+        self.ck_thumb_ng_full = QCheckBox("NG 保存整帧")
         self.ck_alarm_cycle = QCheckBox("节拍超时")
         self.ck_alarm_step = QCheckBox("工步超时 / 容差 NG")
         self.ck_alarm_track = QCheckBox("跟踪丢失")
@@ -360,6 +366,17 @@ class SettingsPage(PageBase):
         self.sp_toast.setSuffix(" s")
         self.sp_toast.setSpecialValueText("不弹浮层")
         self.ck_sound = QCheckBox("报警时响铃")
+        self.sp_alarm_cooldown = QDoubleSpinBox()
+        self.sp_alarm_cooldown.setRange(0.0, 60.0)
+        self.sp_alarm_cooldown.setSingleStep(0.5)
+        self.sp_alarm_cooldown.setDecimals(1)
+        self.sp_alarm_cooldown.setSuffix(" s")
+        self.sp_alarm_cooldown.setSpecialValueText("不合并")
+        self.sp_repeat_notice = QSpinBox()
+        self.sp_repeat_notice.setRange(0, 600)
+        self.sp_repeat_notice.setSuffix(" s")
+        self.sp_repeat_notice.setSpecialValueText("不再提醒")
+        self.ck_critical_bypass = QCheckBox("critical 始终提示")
         self.ck_record = QCheckBox("录制带叠加的检测视频")
         self.ed_out_dir = QLineEdit("out")
         self.sp_out_scale = QDoubleSpinBox()
@@ -401,12 +418,23 @@ class SettingsPage(PageBase):
         form.addRow("OK 保留", self._with_hint(self.sp_retention, "按结果分保留期"))
         form.addRow("NG 保留", self._with_hint(self.sp_retention_ng,
                                                "NG/中断/未完成/试跑"))
+        form.addRow("确认帧", self._with_hint(
+            self.ck_thumbs, "每工步首次判定时留一张小图；默认关闭，不参与判定"))
+        form.addRow("缩略图长边", self._with_hint(
+            self.sp_thumb_px, "只影响追溯页显示，不改判定"))
+        form.addRow("NG 整帧", self._with_hint(
+            self.ck_thumb_ng_full, "NG 时保存整帧缩略图；关闭则仍按 ROI 裁剪"))
         form.addRow("报警类型", self._checks_row(
             self.ck_alarm_cycle, self.ck_alarm_step, self.ck_alarm_track))
         form.addRow("录像/存储", self._checks_row(
             self.ck_alarm_clip, self.ck_alarm_disk))
         form.addRow("浮层时长", self.sp_toast)
         form.addRow("声音", self.ck_sound)
+        form.addRow("报警冷却", self._with_hint(
+            self.sp_alarm_cooldown, "同类报警在该窗口内只提示一次；0=关闭"))
+        form.addRow("持续提醒", self._with_hint(
+            self.sp_repeat_notice, "条件持续存在时，每隔这么久再提示一次"))
+        form.addRow("critical", self.ck_critical_bypass)
         out_label = QLabel("视频输出")
         out_label.setStyleSheet("font-weight:600;padding-top:8px;")
         form.addRow(out_label, QWidget())
@@ -456,13 +484,17 @@ class SettingsPage(PageBase):
         for widget in (self.ed_operator, self.ed_shift, self.ed_out_dir):
             widget.textChanged.connect(self._mark_dirty)
         for widget in (self.sp_retention, self.sp_retention_ng, self.sp_toast,
+                       self.sp_thumb_px, self.sp_alarm_cooldown,
+                       self.sp_repeat_notice,
                        self.sp_out_scale, self.sp_clip_sample,
                        self.sp_clip_scale, self.sp_clip_fps,
                        self.sp_post_roll, self.sp_clip_max_mb):
             widget.valueChanged.connect(self._mark_dirty)
         for box in (self.ck_alarm_cycle, self.ck_alarm_step, self.ck_alarm_track,
                     self.ck_alarm_clip, self.ck_alarm_disk,
-                    self.ck_sound, self.ck_record, self.ck_clip):
+                    self.ck_sound, self.ck_record, self.ck_clip,
+                    self.ck_thumbs, self.ck_thumb_ng_full,
+                    self.ck_critical_bypass):
             box.toggled.connect(self._mark_dirty)
         for combo in (self.cb_clip_policy, self.cb_clip_codec):
             combo.currentIndexChanged.connect(self._mark_dirty)
@@ -668,6 +700,11 @@ class SettingsPage(PageBase):
             self.sp_retention.setValue(int(rec.get("retention_ok_days", legacy) or 0))
             self.sp_retention_ng.setValue(int(rec.get("retention_ng_days", legacy) or 0))
             self.sp_max_total_gb.setValue(float(rec.get("max_total_gb", 0.0) or 0.0))
+            thumbs = rec.get("thumbnails") or {}
+            self.ck_thumbs.setChecked(bool(thumbs.get("enabled", False)))
+            self.sp_thumb_px.setValue(int(thumbs.get("step_px", 200) or 200))
+            self.ck_thumb_ng_full.setChecked(
+                bool(thumbs.get("ng_full_frame", True)))
             self.ck_alarm_cycle.setChecked(bool(alarm.get("cycle_over", True)))
             self.ck_alarm_step.setChecked(bool(alarm.get("step_over", True)))
             self.ck_alarm_track.setChecked(bool(alarm.get("track_lost", True)))
@@ -675,6 +712,12 @@ class SettingsPage(PageBase):
             self.ck_alarm_disk.setChecked(bool(alarm.get("disk_low", True)))
             self.sp_toast.setValue(int(alarm.get("toast_seconds", 6) or 0))
             self.ck_sound.setChecked(bool(alarm.get("sound", False)))
+            self.sp_alarm_cooldown.setValue(
+                float(alarm.get("cooldown_s", 0.0) or 0.0))
+            self.sp_repeat_notice.setValue(
+                int(float(alarm.get("repeat_notice_s", 30.0) or 0.0)))
+            self.ck_critical_bypass.setChecked(
+                bool(alarm.get("critical_bypass", True)))
             self.ck_record.setChecked(bool(out.get("record", False)))
             self.ed_out_dir.setText(str(out.get("dir", "out") or "out"))
             self.sp_out_scale.setValue(float(out.get("out_scale", 1.0) or 1.0))
@@ -739,6 +782,10 @@ class SettingsPage(PageBase):
         rec["retention_days"] = max(int(self.sp_retention.value()),
                                     int(self.sp_retention_ng.value()))
         rec["max_total_gb"] = float(self.sp_max_total_gb.value())
+        thumbs = rec.setdefault("thumbnails", {})
+        thumbs["enabled"] = bool(self.ck_thumbs.isChecked())
+        thumbs["step_px"] = int(self.sp_thumb_px.value())
+        thumbs["ng_full_frame"] = bool(self.ck_thumb_ng_full.isChecked())
         alarm["cycle_over"] = bool(self.ck_alarm_cycle.isChecked())
         alarm["step_over"] = bool(self.ck_alarm_step.isChecked())
         alarm["track_lost"] = bool(self.ck_alarm_track.isChecked())
@@ -746,6 +793,9 @@ class SettingsPage(PageBase):
         alarm["disk_low"] = bool(self.ck_alarm_disk.isChecked())
         alarm["toast_seconds"] = int(self.sp_toast.value())
         alarm["sound"] = bool(self.ck_sound.isChecked())
+        alarm["cooldown_s"] = float(self.sp_alarm_cooldown.value())
+        alarm["repeat_notice_s"] = int(self.sp_repeat_notice.value())
+        alarm["critical_bypass"] = bool(self.ck_critical_bypass.isChecked())
         out["record"] = bool(self.ck_record.isChecked())
         out["dir"] = self.ed_out_dir.text().strip() or "out"
         out["out_scale"] = float(self.sp_out_scale.value())
@@ -950,6 +1000,7 @@ class SettingsPage(PageBase):
             stats = self.records.storage_stats()
             self.lb_storage_stats.setText(
                 f"记录 {stats['records']} · 录像 {stats['videos']} · "
+                f"缩略图 {stats.get('thumbs', 0)} · "
                 f"占用 {stats['used_gb']:.2f} GB · "
                 f"磁盘剩余 {stats['free_gb']:.1f} GB")
             est = self.records.estimate_clip({

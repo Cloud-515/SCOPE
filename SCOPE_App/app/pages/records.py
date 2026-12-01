@@ -7,7 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter,
+                           QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit,
                                QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -648,11 +649,13 @@ class RecordsPage(PageBase):
 
         # 2) 工步明细表
         body = self._make_section("steps")
-        self.steps_table = QTableWidget(0, 6)
+        self.steps_table = QTableWidget(0, 7)
         self.steps_table.setHorizontalHeaderLabels(
-            ["工步", "状态", "进度", "用时", "人工", "说明"])
+            ["工步", "状态", "进度", "用时", "人工", "确认帧", "说明"])
         self.steps_table.horizontalHeaderItem(4).setToolTip(
             "该工步是否由人工确认完成；悬停单元格看确认人/原因")
+        self.steps_table.horizontalHeaderItem(5).setToolTip(
+            "工步首次判定时的确认帧缩略图；旧记录或关闭缩略图时为空")
         self.steps_table.verticalHeader().setVisible(False)
         self.steps_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.steps_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -662,7 +665,7 @@ class RecordsPage(PageBase):
         self.steps_table.setAlternatingRowColors(True)
         self.steps_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.steps_table.verticalHeader().setDefaultSectionSize(26)
-        for col, width in enumerate((150, 52, 48, 52, 52)):
+        for col, width in enumerate((150, 52, 48, 52, 52, 46)):
             self.steps_table.setColumnWidth(col, width)
         self.steps_table.horizontalHeader().setStretchLastSection(True)
         self.steps_table.horizontalHeader().setFixedHeight(26)
@@ -1235,9 +1238,11 @@ class RecordsPage(PageBase):
         alarms = data.get("alarms") or []
         self.alarms.clear()
         for alarm in alarms:
+            repeat = int(alarm.get("repeat") or 0)
+            suffix = f"  ×{repeat}" if repeat > 0 else ""
             self.alarms.addItem(
                 f"{float(alarm.get('t_rel') or 0):6.1f}s  "
-                f"{alarm.get('level', '')}  {alarm.get('text', '')}")
+                f"{alarm.get('level', '')}  {alarm.get('text', '')}{suffix}")
         self.raw_view.setPlainText(json.dumps(
             {k: v for k, v in data.items() if not str(k).startswith("_")},
             ensure_ascii=False, indent=2))
@@ -1286,6 +1291,7 @@ class RecordsPage(PageBase):
                 f"{float(step.get('progress') or 0) * 100:.0f}%",
                 f"{float(step.get('elapsed') or 0):.1f}s",
                 "✓" if manual else "—",
+                "",
                 str(step.get("detail") or "—"),
             )
             tooltip = [str(values[0])]
@@ -1301,6 +1307,26 @@ class RecordsPage(PageBase):
                 if col == 4:
                     item.setToolTip(
                         f"人工确认：{manual_text}" if manual else "无人工确认")
+                elif col == 5:
+                    item.setToolTip("无确认帧")
+                    rel = str(step.get("thumb") or "")
+                    if rel:
+                        path = self.records._safe_path(rel)
+                        if path is not None and path.is_file():
+                            pix = QPixmap(str(path))
+                            if not pix.isNull():
+                                item.setIcon(QIcon(pix.scaled(
+                                    24, 24, Qt.KeepAspectRatio,
+                                    Qt.SmoothTransformation)))
+                                tip = [f"确认帧：{path}"]
+                                kind = str(step.get("thumb_kind") or "")
+                                if kind:
+                                    tip.append(kind)
+                                if step.get("thumb_t") not in (None, ""):
+                                    tip.append(f"{float(step['thumb_t']):.1f}s")
+                                if str(step.get("thumb_fallback")) == "full":
+                                    tip.append("整帧回退")
+                                item.setToolTip("\n".join(tip))
                 else:
                     item.setToolTip(tooltip_text if col == 0 else str(text))
                 if col == 1:
@@ -1321,6 +1347,8 @@ class RecordsPage(PageBase):
                         font.setBold(True)
                         item.setFont(font)
                 if col == 5:
+                    item.setTextAlignment(Qt.AlignCenter)
+                if col == 6:
                     item.setForeground(QColor(theme.DIM))
                 item.setData(Qt.UserRole, step)
                 self.steps_table.setItem(row, col, item)

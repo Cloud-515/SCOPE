@@ -11,6 +11,47 @@ ALARM_LEVELS = {"WARN", "ERROR"}
 MAX_ACK_KEYS = 3000
 
 
+class AlarmThrottle:
+    """同类报警冷却与合并；只影响提示，不影响记录与判定。
+
+    ``cooldown_s <= 0`` 时完全关闭（返回总是允许），用于封版默认/回退。
+    持续报警在 ``repeat_notice_s`` 内只再提醒一次，避免一直响。
+    """
+
+    def __init__(self, cooldown_s: float = 0.0,
+                 repeat_notice_s: float = 30.0,
+                 critical_bypass: bool = True) -> None:
+        self.cooldown_s = max(0.0, float(cooldown_s or 0.0))
+        self.repeat_notice_s = max(0.0, float(repeat_notice_s or 0.0))
+        self.critical_bypass = bool(critical_bypass)
+        self._state: dict[str, dict] = {}
+
+    def reset(self) -> None:
+        self._state.clear()
+
+    def allow(self, key: str, now: float,
+              level: str = "warning") -> tuple[bool, int]:
+        """返回 ``(是否提示, 已合并次数)``。"""
+        key = str(key or "")
+        if self.cooldown_s <= 0.0:
+            return True, 0
+        if self.critical_bypass and str(level).lower() == "critical":
+            return True, 0
+        state = self._state.get(key)
+        if state is None or (now - float(state["last"])) > self.cooldown_s:
+            self._state[key] = {"first": now, "last": now,
+                                "count": 0, "noticed": now}
+            return True, 0
+        state["last"] = now
+        state["count"] = int(state.get("count", 0)) + 1
+        if (self.repeat_notice_s > 0.0
+                and now - float(state.get("noticed", now))
+                >= self.repeat_notice_s):
+            state["noticed"] = now
+            return True, int(state["count"])
+        return False, int(state["count"])
+
+
 def is_alarm(entry: dict) -> bool:
     """是否进入报警中心/横幅。
 

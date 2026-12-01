@@ -39,7 +39,8 @@ from .pages.station import StationPage
 from .pages.studio import StudioPage
 from .services.engine import DetectEngine
 from .services.events import EventBus
-from .services.alarms import alarm_key, is_alarm, load_acked, save_acked
+from .services.alarms import (AlarmThrottle, alarm_key, is_alarm, load_acked,
+                              save_acked)
 from .services.records import CycleRecorder, RecordStore, result_label
 from .services.trigger import TriggerServer
 from .simplified import SimplifiedView
@@ -1600,6 +1601,21 @@ class MainWindow(QMainWindow):
 
     def _on_alarm(self, level: str, text: str, kind: str = "app") -> None:
         if not self._alarm_enabled(kind):
+            return
+        alarm_cfg = self.app_cfg.get("alarm") or {}
+        cfg_key = (float(alarm_cfg.get("cooldown_s", 0.0) or 0.0),
+                   float(alarm_cfg.get("repeat_notice_s", 30.0) or 0.0),
+                   bool(alarm_cfg.get("critical_bypass", True)))
+        throttle = getattr(self, "_ui_alarm_throttle", None)
+        if throttle is None or getattr(self, "_ui_alarm_cfg", None) != cfg_key:
+            throttle = AlarmThrottle(*cfg_key)
+            self._ui_alarm_throttle = throttle
+            self._ui_alarm_cfg = cfg_key
+        if str(level) == "info":
+            allow = True
+        else:
+            allow, _merged = throttle.allow(str(kind), time.monotonic(), level)
+        if not allow:
             return
         self.live_page.add_alarm(level, text)
         ev_level = ("ERROR" if level == "critical" else

@@ -87,7 +87,16 @@
     "retention_ok_days": 0,
     "retention_ng_days": 0,
     "max_total_gb": 0,
-    "shift": ""
+    "shift": "",
+    "thumbnails": {
+      "enabled": false,
+      "step_px": 200,
+      "item_px": 160,
+      "quality": 80,
+      "max_per_cycle": 40,
+      "ng_full_frame": true,
+      "rework_keep": 3
+    }
   },
   "alarm": {
     "cycle_over": true,
@@ -95,7 +104,10 @@
     "toast_seconds": 6,
     "track_lost": true,
     "clip_failed": true,
-    "disk_low": true
+    "disk_low": true,
+    "cooldown_s": 0.0,
+    "repeat_notice_s": 30.0,
+    "critical_bypass": true
   },
   "multi_view": {
     "stale_after_s": 1.0,
