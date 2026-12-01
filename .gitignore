@@ -1,0 +1,82 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# ---- 构建与打包产物 ----
+build/
+build_*/
+dist/
+dist_*/
+SCOPE_App/build/
+SCOPE_App/build_*/
+SCOPE_App/dist/
+SCOPE_App/dist_*/
+SCOPE_Studio/build/
+SCOPE_Studio/build_*/
+SCOPE_Studio/dist/
+SCOPE_Studio/dist_*/
+*.spec
+*.pkg
+*.exe
+*.dll
+*.pyd
+*.so
+*.dylib
+
+# ---- 运行产物 / 数据 / 日志 ----
+out/
+frames/
+frame_res.png
+logs/
+data/
+records/
+
+# ---- 模型权重 ----
+*.pt
+*.onnx
+*.engine
+*.rknn
+
+# ---- 媒体文件 ----
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.wav
+*.mp3
+
+# ---- 业务文档 / 表格（不公开） ----
+*.docx
+*.xlsx
+*.pptx
+*.pdf
+会议讨论内容.md
+学习记录.md
+学习记录.txt
+项目思路.txt
+
+# ---- 配置备份 / 历史版本 ----
+config/**/*.bak
+config/**/*.bak_*
+config/**/*.before*
+config/recipes/_history/
+config/*.bak
+config/*.before*
+
+# ---- 系统 / IDE ----
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.zcode/
+*.log
+$null
+.~lock.*

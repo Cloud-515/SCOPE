@@ -1,0 +1,30 @@
+{
+  "_status": "模板：采集电批样本后复制为 driver.json，并实现 DriverHeadDetector 后端后再启用",
+  "schema": 1,
+  "id": "driver_01",
+  "name": "电批（机体+夹头+批头）",
+  "kind": "driver",
+  "chain": ["body", "chuck", "bit"],
+  "tip_part": "bit",
+  "axis_part": "bit",
+  "template_profile": "config/tools/driver_body_profile/profile.json",
+  "params": {
+    "hand_gate_px": 260,
+    "body_color_mode": "profile",
+    "body_hsv": [],
+    "bit_polarity": "both",
+    "bit_width_px": [3, 18],
+    "bit_len_px": [40, 220],
+    "chuck_offset_px": [0, 0],
+    "tip_require_bit": 1,
+    "contact_radius_px": 0
+  },
+  "parts": [
+    {"name": "body", "role": "anchor", "color_mode": "profile", "note": "机体/握把"},
+    {"name": "chuck", "role": "joint", "color_mode": "grey", "note": "夹头/机头"},
+    {"name": "bit", "role": "shaft", "color_mode": "metal", "note": "批头"},
+    {"name": "tip", "role": "tip", "color_mode": "none", "note": "批头接触点"}
+  ],
+  "work_points": [],
+  "note": "待采集 3 段电批视频（正常/手遮/自遮）后填色、尺寸、模板"
+}

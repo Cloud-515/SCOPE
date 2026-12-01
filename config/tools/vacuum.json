@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "id": "vacuum_01",
+  "name": "吸尘器（黄胶带+灰管+灰嘴）",
+  "kind": "vacuum",
+  "chain": [
+    "band",
+    "tube",
+    "head"
+  ],
+  "tip_part": "head",
+  "axis_part": "tube",
+  "template_profile": "config/tools/vacuum_body_profile/profile.json",
+  "params": {
+    "hand_gate_px": 240,
+    "head_band_area_min": 450,
+    "head_tube_len_max": 145,
+    "head_tube_width_min": 25,
+    "tip_require_head": 1,
+    "template_max": 6,
+    "contact_radius_px": 0
+  },
+  "parts": [
+    {
+      "name": "band",
+      "role": "anchor",
+      "color_mode": "band",
+      "note": "黄胶带握把"
+    },
+    {
+      "name": "tube",
+      "role": "shaft",
+      "color_mode": "grey",
+      "note": "灰色管身"
+    },
+    {
+      "name": "head",
+      "role": "head",
+      "color_mode": "grey",
+      "note": "灰色扁嘴"
+    },
+    {
+      "name": "tip",
+      "role": "tip",
+      "color_mode": "none",
+      "note": "吸嘴接触点"
+    }
+  ],
+  "work_points": [],
+  "note": "第一个工具 profile；电批后续用 driver.json 替换，检测/方位/接触点代码不变。"
+}

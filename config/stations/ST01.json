@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "id": "ST01",
+  "name": "电池包装配工位",
+  "line": "一线",
+  "segment": "装配段",
+  "camera": {
+    "source": "file",
+    "device_index": 0,
+    "rtsp": "",
+    "fallback_file": "E:/c#code/SCOPE/参考视频.mp4",
+    "width": 1920,
+    "height": 1080,
+    "fps": 30.0,
+    "lock_exposure": true,
+    "exposure": -6.0,
+    "lock_white_balance": true,
+    "mono": false,
+    "intrinsics": "",
+    "hfov_deg": 60.0,
+    "marker": {
+      "enable": false,
+      "role": "shadow",
+      "pose": "single",
+      "tool": "vacuum",
+      "family": "aruco4x4_50",
+      "id": 0,
+      "edge_mm": 40.0,
+      "tip_offset_mm": 180.0,
+      "board_file": "",
+      "min_edge_px": 20,
+      "max_reproj_px": 2.0,
+      "lost_frames": 10,
+      "fallback_after": 15,
+      "only_active": true,
+      "apply_to": ["dust_coverage"]
+    }
+  },
+  "tracking": {
+    "scale": 0.5,
+    "model": "homography",
+    "n_features": 260,
+    "min_inliers": 16,
+    "detect_scale": 0.5,
+    "ransac_threshold": 2.5,
+    "lost_patience": 3
+  },
+  "calibration_id": "CL01",
+  "recipe_id": "RP01",
+  "policy": {
+    "record_clip": false,
+    "clip_pre_s": 5.0,
+    "clip_post_s": 5.0,
+    "cycle_timeout_s": 120.0,
+    "stop_line_on_ng": false
+  }
+}

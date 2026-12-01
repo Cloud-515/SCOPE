@@ -1,0 +1,5 @@
+# SCOPE 配置台（tkinter）运行与打包依赖
+opencv-python>=4.6
+numpy>=1.21
+Pillow>=9.0
+pyinstaller>=6.3

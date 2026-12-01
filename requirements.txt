@@ -1,0 +1,18 @@
+# SCOPE 依赖
+# 解释器要求：Python >= 3.7（实测与推荐 3.10；3.6 会报 future feature 语法错误）
+#
+# 仅需 CPU 版 OpenCV 与 numpy；Pillow 用于 HUD 中文渲染
+# （Pillow 缺失时 HUD 会退回 cv2.putText，中文会显示为乱码）
+opencv-python>=4.6
+numpy>=1.21
+Pillow>=9.0
+
+# 吸尘器音频门控（可选）：文件源有音轨时自动启用；未安装 av 时回退视觉
+av>=10.0
+
+# 图形界面（可选）：SCOPE_App/app_main.py  /  python main.py --ui
+# 不装也能用，命令行模式（python main.py）不受影响
+PySide6>=6.5
+
+# 打包 exe（SCOPE_App/build.py、SCOPE_Studio/build.py）
+pyinstaller>=6.3

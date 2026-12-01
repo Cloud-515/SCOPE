@@ -1,0 +1,11 @@
+{
+  "detail_order": [
+    "steps",
+    "video",
+    "alarms",
+    "gantt",
+    "signals",
+    "snapshot",
+    "raw"
+  ]
+}
