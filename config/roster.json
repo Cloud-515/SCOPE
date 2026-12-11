@@ -1,6 +1,22 @@
 {
   "schema": 1,
-  "operators": [],
+  "operators": [
+    {
+      "id": "11",
+      "name": "操作员1",
+      "active": true
+    },
+    {
+      "id": "22",
+      "name": "操作员2",
+      "active": true
+    },
+    {
+      "id": "33",
+      "name": "操作员3",
+      "active": true
+    }
+  ],
   "shifts": [
     {
       "id": "day",
