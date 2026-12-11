@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "SCOPE_App"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QDate, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QComboBox, QDateEdit,  # noqa: E402
                                QLabel, QMessageBox, QScrollArea, QSpinBox,
@@ -248,11 +248,17 @@ def test_records_manual(app: QApplication, store, tmp: Path) -> None:
         "id": "20261111-100000-ST01-op01",
         "created_at": "2026-11-11T10:00:00+08:00",
         "result": "ok", "cycle_time_s": 1.0,
-        "operator": "", "shift": "",
     })
     assert entry and entry.get("operator") == "张三", entry
     assert entry.get("shift") == "白班", entry
-    print("  record operator/shift auto-fill OK")
+    locked = recorder.save({
+        "id": "20261111-100000-ST01-op02",
+        "created_at": "2026-11-11T10:00:00+08:00",
+        "result": "ok", "cycle_time_s": 1.0,
+        "operator": "", "operator_id": "", "shift": "", "shift_id": "",
+    })
+    assert locked and locked.get("operator") == "", locked
+    print("  record operator/shift fill/lock OK")
 
     # 2) 追溯列表/工步详情的“人工”标记与次数
     recs = RecordStore(tmp / "ui_records")
@@ -287,6 +293,8 @@ def test_records_manual(app: QApplication, store, tmp: Path) -> None:
     }, [])
     page = RecordsPage(store, recs)
     page.on_show()
+    page.date_from.setDate(QDate(2026, 11, 11))
+    page.date_to.setDate(QDate(2026, 11, 11))
     app.processEvents()
     assert page.table.columnCount() == 9, page.table.columnCount()
     assert page.table.horizontalHeaderItem(6).text() == "人工"
@@ -297,7 +305,7 @@ def test_records_manual(app: QApplication, store, tmp: Path) -> None:
     page.table.selectRow(0)
     app.processEvents()
     assert page.detail_manual.text() == "1 次", page.detail_manual.text()
-    assert page.steps_table.columnCount() == 6
+    assert page.steps_table.columnCount() == 7
     assert page.steps_table.horizontalHeaderItem(4).text() == "人工"
     assert page.steps_table.item(0, 4).text() == "✓"
 

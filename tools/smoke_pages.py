@@ -71,10 +71,24 @@ def main() -> int:
         "source_time_start": 20.0, "source_time_end": 21.0,
         "result": "ok", "required_done": 1, "required_total": 1,
         "steps_done": 1, "steps_total": 1, "cycle_time_s": 4.0,
-        "operator": "tester", "shift": "白班", "detail": "smoke",
+        "operator": "tester", "operator_id": "E001",
+        "shift": "白班", "shift_id": "day", "detail": "smoke",
+        "manual_count": 1, "manual_by": ["张三"], "manual_by_ids": ["E002"],
+        "manual_shifts": ["白班"], "manual_reasons": ["人工复核已确认"],
+        "manual_reason_codes": ["recheck"],
+        "manual_steps": [{
+            "id": "s1", "name": "步骤1", "by": "张三", "by_id": "E002",
+            "shift": "白班", "shift_id": "day",
+            "reason": "人工复核已确认", "reason_code": "recheck",
+            "at_s": 4.0}],
         "steps": [{"id": "s1", "name": "步骤1", "status": "ok",
                    "started_at_s": 0.0, "done_at_s": 4.0, "elapsed": 4.0,
-                   "progress": 1.0, "detail": "ok"}],
+                   "progress": 1.0, "detail": "人工确认完成",
+                   "manual": True, "manual_by": "张三",
+                   "manual_by_id": "E002", "manual_shift": "白班",
+                   "manual_shift_id": "day",
+                   "manual_reason": "人工复核已确认",
+                   "manual_reason_code": "recheck", "manual_at_s": 4.0}],
         "alarms": [],
     }, [{"t": 1.0, "cycle_t": 0.0, "marked": 1, "rings": 2,
          "vacuum_cov": 0.0, "fg_ratio": 0.0, "inliers": 20,
@@ -90,11 +104,32 @@ def main() -> int:
     csv_path = tmp / "out.csv"
     records.export_csv(records.list_records(), csv_path)
     assert csv_path.exists() and csv_path.stat().st_size > 100
+    csv_text = csv_path.read_text(encoding="utf-8-sig")
+    assert "step1_manual_by" in csv_text and "张三" in csv_text
+    assert "manual_reason_codes" in csv_text and "recheck" in csv_text
 
     records_page = RecordsPage(store, records)
     records_page.on_show()
     app.processEvents()
     assert records_page.table.rowCount() == 1
+
+    class _Ctx:
+        def cancelled(self):
+            return False
+
+    xlsx_path = tmp / "out.xlsx"
+    result = records_page._job_export_excel(_Ctx(), {}, str(xlsx_path))
+    assert result.get("ok"), result
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(xlsx_path)
+        assert "人工确认明细" in wb.sheetnames
+        manual_ws = wb["人工确认明细"]
+        assert manual_ws.max_row == 2, manual_ws.max_row
+        assert manual_ws.cell(2, 6).value == "张三"
+        assert manual_ws.cell(2, 11).value == "recheck"
+    except ImportError:
+        print("  openpyxl 未安装，跳过 Excel 明细断言")
     records_page.table.selectRow(0)
     app.processEvents()
     assert records_page.gantt._steps
@@ -108,13 +143,31 @@ def main() -> int:
 
     settings_page = SettingsPage(store, records, events, stop_engine=lambda: None)
     settings_page.ed_operator.setText("tester")
+    from scope.config.roster import roster_from_dict
+    settings_page._roster = roster_from_dict({
+        "operators": ["张三", "李四"],
+        "shifts": ["白班", "夜班", "中班"],
+        "manual_reasons": ["原因A", "原因B"],
+    })
+    settings_page._fill_identity_choices()
+    assert [settings_page.ed_operator.itemText(i) for i in
+            range(settings_page.ed_operator.count())] == ["张三", "李四"]
+    assert [settings_page.ed_shift.itemText(i) for i in
+            range(settings_page.ed_shift.count())] == ["白班", "夜班", "中班"]
+    settings_page.ed_operator.setText("tester")
     settings_page.sp_toast.setValue(3)
     settings_page.ck_sound.setChecked(True)
     settings_page.ck_record.setChecked(True)
     settings_page.ed_out_dir.setText("temp_out")
     settings_page.sp_out_scale.setValue(0.5)
     assert settings_page.save(), "设置保存失败"
-    assert store.load_app()["records"]["operator"] == "tester"
+    rec_cfg = store.load_app()["records"]
+    assert rec_cfg["operator"] == "tester"
+    saved_roster = store.load_roster()
+    assert [(e.id, e.name) for e in saved_roster.operators] == [
+        ("张三", "张三"), ("李四", "李四")]
+    assert [e.name for e in saved_roster.shifts] == ["白班", "夜班", "中班"]
+    assert [e.label for e in saved_roster.manual_reasons] == ["原因A", "原因B"]
     assert store.load_app()["output"]["record"] is True
     assert store.load_app()["alarm"]["sound"] is True
     settings_page._backup_config()

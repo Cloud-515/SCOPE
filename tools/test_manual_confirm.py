@@ -48,12 +48,25 @@ def check(store, multi: bool) -> None:
     seq = pipe.pipe.seq
     sid = recipe_step_id = seq.order[0]
     assert not seq.steps[sid].done
-    assert eng.confirm_step(sid, "现场确认", "tester")
+    results: list[dict] = []
+    eng.manualConfirmResult.connect(results.append)
+    request_id = eng.confirm_step(
+        sid, "现场确认", "张三", "白班",
+        operator_id="E001", shift_id="day", reason_code="occluded")
+    assert request_id, "confirm_step should return request id"
     eng._drain_manual(pipe, 1.0)
     st = seq.steps[sid]
     print(("multi" if multi else "single"), sid, "manual", st.manual,
           "done", st.done, "status", st.status)
     assert st.manual and st.done and st.status == "ok"
+    assert st.manual_by == "张三" and st.manual_by_id == "E001"
+    assert st.manual_shift == "白班" and st.manual_shift_id == "day"
+    assert st.manual_reason == "现场确认" and st.manual_reason_code == "occluded"
+    assert results and results[-1]["ok"] and results[-1]["request_id"] == request_id
+    # 已完成工步再次确认：必须回执失败，而不是假成功
+    eng.confirm_step(sid, "重复", "李四")
+    eng._drain_manual(pipe, 1.1)
+    assert results[-1]["ok"] is False, results[-1]
     # 下一帧融合信号即使 done=False，也不能把人工确认覆盖掉
     seq.update(2.0, {sid: {"progress": 0.0, "done": False, "detail": "camera"}})
     assert seq.steps[sid].done and seq.steps[sid].status == "ok"

@@ -39,9 +39,10 @@ SUMMARY_FIELDS = (
     "recipe_id", "recipe_name", "recipe_version", "recipe_revision",
     "calibration_id", "source", "source_time_start", "source_time_end",
     "result", "required_done", "required_total", "steps_done", "steps_total",
-    "cycle_time_s", "operator", "shift", "detail", "note", "signals_file",
-    "alarms_count", "manual_count", "flow_real",
-    "video_file", "video_start_s", "video_end_s", "videos",
+    "cycle_time_s", "operator", "operator_id", "shift", "shift_id", "detail",
+    "note", "signals_file", "alarms_count", "manual_count", "manual_by",
+    "manual_by_ids", "manual_shifts", "manual_reasons", "manual_reason_codes",
+    "flow_real", "video_file", "video_start_s", "video_end_s", "videos",
 )
 
 RESULT_LABELS = {"ok": "OK", "ng": "NG", "partial": "中断",
@@ -1335,7 +1336,10 @@ class RecordStore(QObject):
             if needle:
                 hay = " ".join(str(row.get(k, "")) for k in
                                ("id", "station_id", "station_name", "recipe_id",
-                                "recipe_name", "source", "operator", "shift"))
+                                "recipe_name", "source", "operator",
+                                "operator_id", "shift", "shift_id",
+                                "manual_by", "manual_by_ids", "manual_shifts",
+                                "manual_reasons", "manual_reason_codes"))
                 if needle not in hay.lower():
                     continue
             out.append(row)
@@ -1479,6 +1483,11 @@ class RecordStore(QObject):
             steps = data.get("steps") or []
             max_steps = max(max_steps, len(steps))
             item = {key: row.get(key, "") for key in SUMMARY_FIELDS}
+            for key in ("manual_by", "manual_by_ids", "manual_shifts",
+                        "manual_reasons", "manual_reason_codes"):
+                value = item.get(key)
+                if isinstance(value, (list, tuple)):
+                    item[key] = "、".join(str(x) for x in value if x)
             item["result"] = effective_result(row)
             item["result_label"] = result_label(item["result"])
             for i, step in enumerate(steps, start=1):
@@ -1488,11 +1497,24 @@ class RecordStore(QObject):
                 item[f"step{i}_done_s"] = step.get("done_at_s", "")
                 item[f"step{i}_elapsed_s"] = step.get("elapsed", "")
                 item[f"step{i}_detail"] = step.get("detail", "")
+                item[f"step{i}_manual"] = "是" if step.get("manual") else ""
+                item[f"step{i}_manual_by"] = step.get("manual_by", "")
+                item[f"step{i}_manual_by_id"] = step.get("manual_by_id", "")
+                item[f"step{i}_manual_shift"] = step.get("manual_shift", "")
+                item[f"step{i}_manual_shift_id"] = step.get("manual_shift_id", "")
+                item[f"step{i}_manual_reason"] = step.get("manual_reason", "")
+                item[f"step{i}_manual_reason_code"] = step.get(
+                    "manual_reason_code", "")
+                item[f"step{i}_manual_at_s"] = step.get("manual_at_s", "")
             rows.append(item)
         keys = list(SUMMARY_FIELDS) + ["result_label"]
         for i in range(1, max_steps + 1):
             keys += [f"step{i}_name", f"step{i}_status", f"step{i}_start_s",
-                     f"step{i}_done_s", f"step{i}_elapsed_s", f"step{i}_detail"]
+                     f"step{i}_done_s", f"step{i}_elapsed_s", f"step{i}_detail",
+                     f"step{i}_manual", f"step{i}_manual_by",
+                     f"step{i}_manual_by_id", f"step{i}_manual_shift",
+                     f"step{i}_manual_shift_id", f"step{i}_manual_reason",
+                     f"step{i}_manual_reason_code", f"step{i}_manual_at_s"]
         with open(path, "w", encoding="utf-8-sig", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=keys)
             writer.writeheader()
@@ -1823,12 +1845,12 @@ class CycleRecorder:
         if calib is not None:
             data.setdefault("calibration_id", calib.id)
         rec_cfg = self.app_cfg.get("records") or {}
-        # 引擎摘要里的 operator/shift 是空占位；这里统一回填配置值，
-        # 保证设置页填的操作员/班次自动写进每一条记录。
-        data["operator"] = str(
-            data.get("operator") or rec_cfg.get("operator") or "").strip()
-        data["shift"] = str(
-            data.get("shift") or rec_cfg.get("shift") or "").strip()
+        # 只在字段缺失时补默认值；空字符串是引擎在开件时锁定的真实结果，
+        # 不能被保存时的实时配置覆盖（否则中途改设置会改写已开件身份）。
+        data.setdefault("operator", str(rec_cfg.get("operator") or "").strip())
+        data.setdefault("shift", str(rec_cfg.get("shift") or "").strip())
+        data.setdefault("operator_id", "")
+        data.setdefault("shift_id", "")
         try:
             entry = self.store.append(data, signals or [])
         except Exception as exc:

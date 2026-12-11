@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "operators": [],
+  "shifts": [
+    {
+      "id": "day",
+      "name": "白班",
+      "active": true
+    },
+    {
+      "id": "night",
+      "name": "夜班",
+      "active": true
+    }
+  ],
+  "manual_reasons": [
+    {
+      "code": "recheck",
+      "label": "人工复核已确认",
+      "active": true
+    },
+    {
+      "code": "occluded",
+      "label": "相机遮挡/画面不清",
+      "active": true
+    },
+    {
+      "code": "lighting",
+      "label": "反光/光线异常",
+      "active": true
+    },
+    {
+      "code": "missed",
+      "label": "检测未识别/漏检",
+      "active": true
+    }
+  ]
+}

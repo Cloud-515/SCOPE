@@ -69,8 +69,11 @@ class StepView:
     forced: bool = False           # 已按容差放行后续
     manual: bool = False           # 人工确认完成
     manual_by: str = ""
+    manual_by_id: str = ""
     manual_reason: str = ""
+    manual_reason_code: str = ""
     manual_shift: str = ""
+    manual_shift_id: str = ""
     manual_at: float = 0.0         # 人工确认时刻（视频时间，绝对）
     source: str = ""               # 多视角：确认该步的视角（items 融合为逗号列表）
     fusion: str = "primary"
@@ -443,6 +446,7 @@ class DetectEngine(QThread):
     finishedCycle = Signal(dict)         # 一轮播放结束
     cycleDone = Signal(dict)             # 工件本轮完成（含摘要 + 信号采样）
     cycleAborted = Signal(dict)          # 中途停止/视频结束未完成
+    manualConfirmResult = Signal(dict)   # 人工确认是否真正写入工步（下一帧回执）
     alarm = Signal(str, str)             # level(critical|warning|info), 文案
     alarmEvent = Signal(dict)            # 带 kind 的结构化报警（设置页按类型过滤）
     logLine = Signal(str)                # 状态栏文本
@@ -538,6 +542,8 @@ class DetectEngine(QThread):
         rec_cfg = self.app_cfg.get("records") or {}
         self._records_operator = str(rec_cfg.get("operator") or "").strip()
         self._records_shift = str(rec_cfg.get("shift") or "").strip()
+        self._records_operator_id = ""
+        self._records_shift_id = ""
         # ---- 工步确认帧缩略图（默认关闭；不参与判定） ----
         thumb_cfg = dict(rec_cfg.get("thumbnails") or {})
         self._thumb_enabled = bool(thumb_cfg.get("enabled", False))
@@ -559,7 +565,9 @@ class DetectEngine(QThread):
             critical_bypass=bool(alarm_cfg.get("critical_bypass", True)))
         self._alarm_entries: dict[str, dict] = {}
         self._cycle_operator = ""
+        self._cycle_operator_id = ""
         self._cycle_shift = ""
+        self._cycle_shift_id = ""
         try:
             self._max_total_gb = float(rec_cfg.get("max_total_gb", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -604,16 +612,35 @@ class DetectEngine(QThread):
         self._last_steps: list[StepView] = []
         self._next_cycle = False
         self._manual_lock = threading.Lock()
-        self._manual_cmds: list[tuple[str, str, str]] = []
+        self._manual_cmds: list[dict] = []
 
     # ------------------------------------------------------------ 外部控制
     def set_view(self, view: str) -> None:
         self._view = view
 
-    def set_records_identity(self, operator: str = "", shift: str = "") -> None:
+    def set_records_identity(self, operator: str = "", shift: str = "",
+                             operator_id: str = "", shift_id: str = "") -> None:
         """更新“下一轮”记录的操作员/班次；当前已开件的轮次保持开始时的值。"""
         self._records_operator = str(operator or "").strip()
         self._records_shift = str(shift or "").strip()
+        self._records_operator_id = str(operator_id or "").strip()
+        self._records_shift_id = str(shift_id or "").strip()
+
+    def cycle_identity(self) -> dict:
+        """当前本件的身份；没有进行中的件时返回下一轮默认值。"""
+        active = bool(self._cycle_active)
+        return {
+            "active": active,
+            "record_id": self._record_id if active else "",
+            "operator": (self._cycle_operator if active
+                         else self._records_operator),
+            "operator_id": (self._cycle_operator_id if active
+                            else self._records_operator_id),
+            "shift": (self._cycle_shift if active
+                      else self._records_shift),
+            "shift_id": (self._cycle_shift_id if active
+                         else self._records_shift_id),
+        }
 
     def view(self) -> str:
         return self._view
@@ -639,15 +666,54 @@ class DetectEngine(QThread):
         self._next_cycle = True
 
     def confirm_step(self, step_id: str, reason: str, operator: str,
-                     shift: str = "") -> bool:
-        """人工确认某工步完成；命令排队到检测线程，下一帧生效。"""
-        if not step_id:
-            return False
+                     shift: str = "", *, operator_id: str = "",
+                     shift_id: str = "", reason_code: str = "") -> str:
+        """人工确认某工步完成；命令排队到检测线程，下一帧生效。
+
+        返回请求 ID（空字符串表示参数不合法/未入队）。真正是否写入工步，
+        由 ``manualConfirmResult`` 在下一帧回执。
+        """
+        step_id = str(step_id or "").strip()
+        reason = str(reason or "").strip()[:200]
+        operator = str(operator or "").strip()[:64]
+        shift = str(shift or "").strip()[:64]
+        if not step_id or not reason or not operator:
+            return ""
+        request_id = uuid.uuid4().hex[:8]
         with self._manual_lock:
-            self._manual_cmds.append((str(step_id), str(reason),
-                                      str(operator), str(shift)))
+            self._manual_cmds.append({
+                "request_id": request_id,
+                "step_id": step_id,
+                "reason": reason,
+                "operator": operator,
+                "operator_id": str(operator_id or "").strip()[:64],
+                "shift": shift,
+                "shift_id": str(shift_id or "").strip()[:64],
+                "reason_code": str(reason_code or "").strip()[:64],
+            })
             self._manual_cmds = self._manual_cmds[-10:]
-        return True
+        return request_id
+
+    def _manual_result(self, cmd: dict, ok: bool, message: str,
+                       step_name: str = "", at_s: float | None = None) -> dict:
+        rel = (round(max(0.0, float(at_s)), 3) if at_s is not None
+               else round(max(0.0, float(self._last_t or 0.0) -
+                              float(self._cycle_t0 or 0.0)), 3))
+        return {
+            "ok": bool(ok),
+            "request_id": str(cmd.get("request_id") or ""),
+            "record_id": self._record_id,
+            "step_id": str(cmd.get("step_id") or ""),
+            "step_name": step_name,
+            "operator": str(cmd.get("operator") or ""),
+            "operator_id": str(cmd.get("operator_id") or ""),
+            "shift": str(cmd.get("shift") or ""),
+            "shift_id": str(cmd.get("shift_id") or ""),
+            "reason": str(cmd.get("reason") or ""),
+            "reason_code": str(cmd.get("reason_code") or ""),
+            "at_s": round(rel, 3),
+            "message": message,
+        }
 
     def _drain_manual(self, pipe, t_frame: float) -> None:
         with self._manual_lock:
@@ -655,16 +721,40 @@ class DetectEngine(QThread):
             self._manual_cmds = []
         if not commands:
             return
+        rel = max(0.0, float(t_frame) - float(self._cycle_t0 or 0.0))
         if not self._cycle_active:
-            self.logLine.emit("人工确认失败：当前没有进行中的工件")
+            for cmd in commands:
+                message = "当前没有进行中的工件"
+                self.logLine.emit(f"人工确认失败：{message}")
+                self.manualConfirmResult.emit(
+                    self._manual_result(cmd, False, message, at_s=rel))
             return
         seq = getattr(getattr(pipe, "pipe", None), "seq", None)
         if seq is None:
-            self.logLine.emit("人工确认失败：当前配方没有工步顺序状态")
+            for cmd in commands:
+                message = "当前配方没有工步顺序状态"
+                self.logLine.emit(f"人工确认失败：{message}")
+                self.manualConfirmResult.emit(
+                    self._manual_result(cmd, False, message, at_s=rel))
             return
-        for step_id, reason, operator, shift in commands:
-            if not seq.confirm(step_id, reason, operator, t_frame, shift):
-                self.logLine.emit(f"人工确认忽略：工步 {step_id} 不存在/已完成/已超时")
+        for cmd in commands:
+            step_id = str(cmd.get("step_id") or "")
+            reason = str(cmd.get("reason") or "")
+            operator = str(cmd.get("operator") or "")
+            shift = str(cmd.get("shift") or "")
+            stat = seq.steps.get(step_id)
+            step_name = str(getattr(stat, "name", "") or step_id)
+            ok = seq.confirm(
+                step_id, reason, operator, t_frame, shift,
+                operator_id=str(cmd.get("operator_id") or ""),
+                shift_id=str(cmd.get("shift_id") or ""),
+                reason_code=str(cmd.get("reason_code") or ""))
+            if not ok:
+                message = "工步不存在/已完成/已超时"
+                self.logLine.emit(f"人工确认忽略：{step_name} · {message}")
+                self.manualConfirmResult.emit(
+                    self._manual_result(cmd, False, message, step_name,
+                                        at_s=rel))
                 continue
             text = f"人工确认完成：{step_id}"
             if operator:
@@ -674,13 +764,22 @@ class DetectEngine(QThread):
             if reason:
                 text += f" · {reason}"
             self.logLine.emit(text)
-            rel = max(0.0, float(t_frame) - float(self._cycle_t0 or 0.0))
             self._cycle_alarms.append({
                 "t": round(float(t_frame), 3), "t_rel": round(rel, 3),
+                "record_id": self._record_id,
                 "level": "info", "kind": "manual_confirm", "text": text})
             self.alarmEvent.emit({
                 "t": float(t_frame), "t_rel": rel, "level": "info",
-                "kind": "manual_confirm", "text": text})
+                "kind": "manual_confirm", "text": text,
+                "record_id": self._record_id, "step_id": step_id,
+                "operator": operator, "operator_id": cmd.get("operator_id", ""),
+                "shift": shift, "shift_id": cmd.get("shift_id", ""),
+                "reason": reason, "reason_code": cmd.get("reason_code", "")})
+            self.manualConfirmResult.emit(
+                self._manual_result(
+                    cmd, True,
+                    " · ".join(x for x in (operator, shift, reason) if x),
+                    step_name, at_s=rel))
 
     # ------------------------------------------------------------ 分件触发
     def trigger_start(self) -> tuple[bool, str]:
@@ -1769,7 +1868,9 @@ class DetectEngine(QThread):
         self._cycle_anchor = 0.0
         self._cycle_start_wall = ""
         self._cycle_operator = ""
+        self._cycle_operator_id = ""
         self._cycle_shift = ""
+        self._cycle_shift_id = ""
         self._cycle_signals = []
         self._cycle_alarms = []
         self._last_sample_t = -1e9
@@ -2006,7 +2107,9 @@ class DetectEngine(QThread):
     def _begin_cycle_record(self, t0: float) -> None:
         stamp = datetime.now()
         self._cycle_operator = self._records_operator
+        self._cycle_operator_id = self._records_operator_id
         self._cycle_shift = self._records_shift
+        self._cycle_shift_id = self._records_shift_id
         self._record_id = (f"{stamp:%Y%m%d-%H%M%S}-{self.station.id}-"
                            f"{uuid.uuid4().hex[:4]}")
         self._clip_rel = ""
@@ -2261,10 +2364,15 @@ class DetectEngine(QThread):
                 "late": bool(view.late), "tolerated": bool(view.tolerated),
                 "forced": bool(view.forced), "manual": bool(view.manual),
                 "manual_by": str(view.manual_by or ""),
+                "manual_by_id": str(getattr(view, "manual_by_id", "") or ""),
                 "manual_reason": str(view.manual_reason or ""),
+                "manual_reason_code": str(
+                    getattr(view, "manual_reason_code", "") or ""),
                 "manual_at_s": (round(max(0.0, float(view.manual_at) - t0), 3)
                                 if view.manual and view.manual_at > 0 else None),
                 "manual_shift": str(getattr(view, "manual_shift", "") or ""),
+                "manual_shift_id": str(
+                    getattr(view, "manual_shift_id", "") or ""),
                 "source": str(getattr(view, "source", "") or ""),
                 "fusion": str(getattr(view, "fusion", "primary") or "primary"),
                 "assigned_views": list(getattr(view, "assigned_views", []) or []),
@@ -2317,17 +2425,37 @@ class DetectEngine(QThread):
             "steps_done": steps_done,
             "steps_total": steps_total,
             "manual_count": len(manual_steps),
+            "manual_by": sorted({s.get("manual_by", "") for s in manual_steps
+                                 if s.get("manual_by")}),
+            "manual_by_ids": sorted({s.get("manual_by_id", "")
+                                     for s in manual_steps
+                                     if s.get("manual_by_id")}),
+            "manual_shifts": sorted({s.get("manual_shift", "")
+                                     for s in manual_steps
+                                     if s.get("manual_shift")}),
+            "manual_reasons": sorted({s.get("manual_reason", "")
+                                      for s in manual_steps
+                                      if s.get("manual_reason")}),
+            "manual_reason_codes": sorted(
+                {s.get("manual_reason_code", "") for s in manual_steps
+                 if s.get("manual_reason_code")}),
             "manual_steps": [
                 {"id": s.get("id", ""), "name": s.get("name", ""),
-                 "by": s.get("manual_by", ""), "shift": s.get("manual_shift", ""),
+                 "by": s.get("manual_by", ""),
+                 "by_id": s.get("manual_by_id", ""),
+                 "shift": s.get("manual_shift", ""),
+                 "shift_id": s.get("manual_shift_id", ""),
                  "reason": s.get("manual_reason", ""),
+                 "reason_code": s.get("manual_reason_code", ""),
                  "at_s": s.get("manual_at_s")} for s in manual_steps],
             "cycle_time_s": round(cycle_time, 3),
             "started_at": self._cycle_start_wall or
                           datetime.now().astimezone().isoformat(timespec="seconds"),
             "ended_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "operator": self._cycle_operator or self._records_operator,
-            "shift": self._cycle_shift or self._records_shift,
+            "operator": self._cycle_operator,
+            "operator_id": self._cycle_operator_id,
+            "shift": self._cycle_shift,
+            "shift_id": self._cycle_shift_id,
             "detail": reason,
             "flow_real": bool(self._flow_arrive_t),
             "video_file": video_file,
@@ -2422,8 +2550,13 @@ class DetectEngine(QThread):
             view.forced = bool(stat.forced)
             view.manual = bool(getattr(stat, "manual", False))
             view.manual_by = str(getattr(stat, "manual_by", ""))
+            view.manual_by_id = str(getattr(stat, "manual_by_id", ""))
             view.manual_reason = str(getattr(stat, "manual_reason", ""))
+            view.manual_reason_code = str(
+                getattr(stat, "manual_reason_code", ""))
             view.manual_shift = str(getattr(stat, "manual_shift", "") or "")
+            view.manual_shift_id = str(
+                getattr(stat, "manual_shift_id", "") or "")
             view.manual_at = float(getattr(stat, "manual_at", 0.0) or 0.0)
             if stat.done:
                 view.elapsed = max(0.0, stat.done_at - stat.started_at) \
@@ -2457,8 +2590,13 @@ class DetectEngine(QThread):
             view.started_at = float(getattr(stat, "started_at", -1.0))
             view.manual = bool(getattr(stat, "manual", False))
             view.manual_by = str(getattr(stat, "manual_by", ""))
+            view.manual_by_id = str(getattr(stat, "manual_by_id", ""))
             view.manual_reason = str(getattr(stat, "manual_reason", ""))
+            view.manual_reason_code = str(
+                getattr(stat, "manual_reason_code", ""))
             view.manual_shift = str(getattr(stat, "manual_shift", "") or "")
+            view.manual_shift_id = str(
+                getattr(stat, "manual_shift_id", "") or "")
             view.manual_at = float(getattr(stat, "manual_at", 0.0) or 0.0)
             if not step_def.enabled:
                 view.status = "skip"

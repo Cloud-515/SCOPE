@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 # 语义色（浅色底版本）
 PENDING = "#DC2626"      # 未完成 / NG
 ACTIVE = "#B45309"       # 进行中
@@ -36,6 +38,11 @@ STATUS_COLORS = {"ok": DONE, "ing": ACTIVE, "wait": IDLE, "ng": PENDING,
 
 MONO = "Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace"
 UI_FONT = "Microsoft YaHei UI, Microsoft YaHei, Segoe UI, sans-serif"
+
+_ASSET_DIR = Path(__file__).resolve().parent / "assets"
+_CHEVRON_DOWN = (_ASSET_DIR / "chevron_down.png").as_posix()
+_CHEVRON_UP = (_ASSET_DIR / "chevron_up.png").as_posix()
+_CHECK_WHITE = (_ASSET_DIR / "check_white.png").as_posix()
 
 
 def stylesheet() -> str:
@@ -166,6 +173,98 @@ QPushButton[role="tool"] {{ padding: 4px 9px; }}
 QPushButton[alarm="true"] {{ border-color: {WARN}; color: {WARN}; }}
 QPushButton#NavBtn {{ text-align: left; }}
 
+/* ---------- 人工确认弹窗（单选卡片） ---------- */
+QDialog#ManualConfirm {{ background: {PANEL}; }}
+QDialog#ManualConfirm QLabel {{ background: transparent; }}
+QDialog#ManualConfirm QWidget#DialogHeader,
+QDialog#ManualConfirm QWidget#DialogFooter,
+QDialog#ManualConfirm QWidget#FieldRow,
+QDialog#ManualConfirm QWidget#OptionGrid,
+QDialog#ManualConfirm QDialogButtonBox {{ background: transparent; }}
+
+QDialog#ManualConfirm QLabel#DialogTitle {{
+    color: {TEXT}; font-size: 22px; font-weight: 700;
+}}
+QDialog#ManualConfirm QLabel#DialogMeta {{ color: {DIM}; font-size: 12px; }}
+QDialog#ManualConfirm QLabel#StatusPill {{
+    color: {WARN}; background: #FFFBEB; border: 1px solid #FDE68A;
+    border-radius: 10px; padding: 4px 10px;
+    font-size: 11px; font-weight: 600;
+}}
+QDialog#ManualConfirm QLabel#FieldLabel {{
+    color: {TEXT}; font-size: 13px; font-weight: 600;
+}}
+QDialog#ManualConfirm QLabel#FieldBadge {{
+    border-radius: 9px; padding: 3px 8px;
+    font-size: 10px; font-weight: 600;
+}}
+QDialog#ManualConfirm QLabel#FieldBadge[required="true"] {{
+    color: {WARN}; background: #FFFBEB; border: 1px solid #FDE68A;
+}}
+QDialog#ManualConfirm QLabel#FieldBadge[required="false"] {{
+    color: {DIM}; background: #F8FAFC; border: 1px solid #E2E8F0;
+}}
+QDialog#ManualConfirm QLabel#FootHint {{ color: #94A3B8; font-size: 11px; }}
+
+QDialog#ManualConfirm QPushButton#OptionCard {{
+    background: #FFFFFF; border: 2px solid #E7EDF5;
+    border-radius: 12px; padding: 0; min-height: 48px; text-align: left;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard:hover {{
+    border-color: #94A3B8; background: #FCFDFE;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard:focus {{
+    border-color: #94A3B8;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard:checked {{
+    border-color: {ACCENT}; background: #EFF6FF;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard:checked:hover {{
+    background: #E8F1FF;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard[other="true"] {{
+    border-style: dashed;
+}}
+QDialog#ManualConfirm QPushButton#OptionCard[other="true"]:checked {{
+    border-style: solid;
+}}
+
+QDialog#ManualConfirm QLabel#OptionText {{
+    color: #334155; font-size: 13px;
+}}
+QDialog#ManualConfirm QLabel#OptionText[selected="true"] {{
+    color: #1E40AF; font-weight: 600;
+}}
+QDialog#ManualConfirm QLabel#OptionRadio {{
+    border: 2px solid #CBD5E1; border-radius: 9px; background: #FFFFFF;
+}}
+QDialog#ManualConfirm QLabel#OptionRadio[other="true"] {{
+    border-style: dashed;
+}}
+QDialog#ManualConfirm QLabel#OptionRadio[selected="true"] {{
+    border-color: {ACCENT}; border-style: solid; background: {ACCENT};
+}}
+QDialog#ManualConfirm QLabel#OptionDot {{
+    background: transparent; border-radius: 3px;
+}}
+QDialog#ManualConfirm QLabel#OptionDot[selected="true"] {{
+    background: #FFFFFF;
+}}
+QDialog#ManualConfirm QLabel#OptionCheck {{
+    color: transparent; background: transparent;
+    border-radius: 10px; font-size: 11px; font-weight: 800;
+}}
+QDialog#ManualConfirm QLabel#OptionCheck[selected="true"] {{
+    color: #FFFFFF; background: {ACCENT};
+}}
+QDialog#ManualConfirm QPushButton#DialogOk,
+QDialog#ManualConfirm QPushButton#DialogCancel {{
+    border-radius: 10px; font-size: 13px; padding: 6px 16px;
+}}
+QDialog#ManualConfirm QLineEdit {{
+    border: 2px solid {ACCENT}; border-radius: 10px; padding: 0 13px;
+}}
+
 /* ---------- 下拉框 ---------- */
 QComboBox {{
     background: {PANEL}; border: 1px solid {LINE2}; border-radius: 6px;
@@ -174,7 +273,12 @@ QComboBox {{
 QComboBox:hover {{ border-color: {ACCENT}; }}
 QComboBox:focus {{ border-color: {ACCENT}; }}
 QComboBox:disabled {{ color: {DISABLED_FG}; background: {DISABLED_BG}; border-color: {LINE}; }}
-QComboBox::drop-down {{ border: none; width: 16px; }}
+QComboBox::drop-down {{
+    border: none; border-left: 1px solid {LINE}; width: 26px;
+}}
+QComboBox::down-arrow {{
+    image: url("{_CHEVRON_DOWN}"); width: 12px; height: 12px;
+}}
 QComboBox QAbstractItemView {{
     background: {PANEL}; border: 1px solid {LINE2};
     selection-background-color: {SELECTED}; color: {TEXT};
@@ -254,6 +358,90 @@ QMenu {{
     background: {PANEL}; border: 1px solid {LINE2}; color: {TEXT};
 }}
 QMenu::item:selected {{ background: {SELECTED}; }}
+
+/* ---------- 设置页：分区卡片与字段层级 ---------- */
+QWidget#SettingsPage {{ background: {BG}; }}
+QWidget#SettingsPage QLabel {{ background: transparent; }}
+QWidget#SettingsPage QWidget#SettingsRow,
+QWidget#SettingsPage QWidget#SettingsField {{ background: transparent; }}
+QWidget#SettingsPage QLabel#SettingsPageTitle {{
+    color: {TEXT}; font-size: 18px; font-weight: 600;
+}}
+QWidget#SettingsPage QLabel#SettingsTabDesc {{
+    color: {DIM}; font-size: 12px; padding: 2px 2px 0 2px;
+}}
+QWidget#SettingsPage QTabWidget#SettingsTabs::pane {{
+    border: none; background: transparent;
+}}
+QWidget#SettingsPage QTabBar::tab {{
+    background: transparent; color: {DIM};
+    padding: 9px 18px; margin-right: 6px;
+    border: 1px solid transparent; border-radius: 8px;
+    font-size: 13px;
+}}
+QWidget#SettingsPage QTabBar::tab:hover {{
+    background: {HOVER}; color: {TEXT};
+}}
+QWidget#SettingsPage QTabBar::tab:selected {{
+    background: {PANEL}; color: {ACCENT};
+    border-color: {LINE}; font-weight: 600;
+}}
+QWidget#SettingsPage QFrame#SettingsCard {{
+    background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px;
+}}
+QWidget#SettingsPage QFrame#SettingsCard QLabel {{ background: transparent; }}
+QWidget#SettingsPage QLabel#SettingsCardTitle {{
+    color: {TEXT}; font-size: 14px; font-weight: 600;
+}}
+QWidget#SettingsPage QLabel#SettingsCardHint {{
+    color: {DIM}; font-size: 11px;
+}}
+QWidget#SettingsPage QLabel#SettingsFieldLabel {{
+    color: {TEXT}; font-size: 12px; font-weight: 600;
+}}
+QWidget#SettingsPage QLabel#SettingsFieldHint {{
+    color: {DIM}; font-size: 11px;
+}}
+QWidget#SettingsPage QLineEdit,
+QWidget#SettingsPage QComboBox {{
+    min-height: 34px; border-radius: 8px; padding: 6px 10px;
+}}
+QWidget#SettingsPage QSpinBox,
+QWidget#SettingsPage QDoubleSpinBox {{
+    min-height: 30px; border-radius: 8px;
+}}
+QWidget#SettingsPage QSpinBox::up-button,
+QWidget#SettingsPage QDoubleSpinBox::up-button {{
+    subcontrol-origin: border; subcontrol-position: top right;
+    width: 24px; background: {PANEL2};
+    border-left: 1px solid {LINE}; border-bottom: 1px solid {LINE};
+    border-top-right-radius: 8px;
+}}
+QWidget#SettingsPage QSpinBox::down-button,
+QWidget#SettingsPage QDoubleSpinBox::down-button {{
+    subcontrol-origin: border; subcontrol-position: bottom right;
+    width: 24px; background: {PANEL2};
+    border-left: 1px solid {LINE};
+    border-bottom-right-radius: 8px;
+}}
+QWidget#SettingsPage QSpinBox::up-arrow,
+QWidget#SettingsPage QDoubleSpinBox::up-arrow {{
+    image: url("{_CHEVRON_UP}"); width: 10px; height: 10px;
+}}
+QWidget#SettingsPage QSpinBox::down-arrow,
+QWidget#SettingsPage QDoubleSpinBox::down-arrow {{
+    image: url("{_CHEVRON_DOWN}"); width: 10px; height: 10px;
+}}
+QWidget#SettingsPage QCheckBox {{
+    background: transparent; color: #334155; font-size: 12px; spacing: 8px;
+}}
+QWidget#SettingsPage QCheckBox::indicator {{
+    width: 16px; height: 16px; border-radius: 4px;
+}}
+QWidget#SettingsPage QCheckBox::indicator:checked {{
+    background: {ACCENT}; border-color: {ACCENT};
+    image: url("{_CHECK_WHITE}");
+}}
 """
 
 

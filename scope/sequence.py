@@ -57,8 +57,11 @@ class StepRuntime:
     blocked: bool = False          # 容差设置为 block，超时后继续等
     manual: bool = False           # 手动放行/人工确认完成
     manual_by: str = ""
+    manual_by_id: str = ""
     manual_reason: str = ""
+    manual_reason_code: str = ""
     manual_shift: str = ""
+    manual_shift_id: str = ""
     manual_at: float = 0.0
 
 
@@ -104,15 +107,19 @@ class SequenceFsm:
             st.manual = True
 
     def confirm(self, step_id: str, reason: str, operator: str,
-                at: float, shift: str = "") -> bool:
+                at: float, shift: str = "", *, operator_id: str = "",
+                shift_id: str = "", reason_code: str = "") -> bool:
         """人工确认某工步已完成；记录确认人/班次/原因/时间供追溯。"""
         st = self.steps.get(step_id)
         if (st is None or not st.enabled or st.done or st.tolerated):
             return False
         st.manual = True
         st.manual_by = str(operator or "")
+        st.manual_by_id = str(operator_id or "")
         st.manual_reason = str(reason or "")
+        st.manual_reason_code = str(reason_code or "")
         st.manual_shift = str(shift or "")
+        st.manual_shift_id = str(shift_id or "")
         st.manual_at = float(at)
         st.done = True
         st.done_at = float(at)
@@ -148,8 +155,11 @@ class SequenceFsm:
             st.blocked = False
             st.manual = False
             st.manual_by = ""
+            st.manual_by_id = ""
             st.manual_reason = ""
+            st.manual_reason_code = ""
             st.manual_shift = ""
+            st.manual_shift_id = ""
             st.manual_at = 0.0
         self.t0 = None
         self.t_end = None
@@ -333,7 +343,12 @@ class SequenceFsm:
                 "status": st.status, "progress": st.progress, "detail": st.detail,
                 "late": st.late, "tolerated": st.tolerated, "forced": st.forced,
                 "manual": st.manual, "manual_by": st.manual_by,
-                "manual_reason": st.manual_reason, "manual_at": st.manual_at,
+                "manual_by_id": st.manual_by_id,
+                "manual_reason": st.manual_reason,
+                "manual_reason_code": st.manual_reason_code,
+                "manual_shift": st.manual_shift,
+                "manual_shift_id": st.manual_shift_id,
+                "manual_at": st.manual_at,
                 "required": st.required, "enabled": st.enabled,
             })
         current_name = self.steps[current].name if current else ""

@@ -25,6 +25,8 @@ from .schema import (SCHEMA_VERSION, Calibration, CompleteRule, GateRule, Recipe
                      calibration_to_dict, default_params, recipe_from_dict,
                      read_json, station_from_dict, validate_recipe,
                      validate_station, write_json)
+from .roster import (Roster, roster_from_dict, roster_to_dict,
+                     validate_roster)
 
 
 class RecipeConflict(RuntimeError):
@@ -40,6 +42,7 @@ class ConfigStore:
         self.recipes_dir = self.root / "recipes"
         self.calib_dir = self.root / "calib"
         self.app_path = self.root / "app.json"
+        self.roster_path = self.root / "roster.json"
         self._mtimes: dict[str, float] = {}
         self.load_errors: list[tuple[str, str]] = []
 
@@ -70,7 +73,25 @@ class ConfigStore:
         if not self.app_path.exists():
             write_json(self.app_path, DEFAULT_APP)
             created.append(str(self.app_path))
+        if not self.roster_path.exists():
+            self.save_roster(self._bootstrap_roster())
+            created.append(str(self.roster_path))
         return created
+
+    def _bootstrap_roster(self) -> Roster:
+        """首次建 roster.json：优先继承 app.json 里的旧名单。"""
+        rec: dict = {}
+        if self.app_path.exists():
+            try:
+                rec = (read_json(self.app_path) or {}).get("records") or {}
+            except Exception as exc:                       # noqa: BLE001
+                self.load_errors.append(
+                    (str(self.app_path), f"{type(exc).__name__}: {exc}"))
+        return roster_from_dict({
+            "operators": rec.get("operators") or [],
+            "shifts": rec.get("shifts") or [],
+            "manual_reasons": rec.get("manual_reasons") or [],
+        })
 
     def _bootstrap_calibration(self, legacy_roi: str | Path) -> Calibration:
         p = Path(legacy_roi)
@@ -290,8 +311,32 @@ class ConfigStore:
         return merged
 
     def save_app(self, data: dict) -> Path:
-        write_json(self.app_path, data)
+        cleaned = dict(data or {})
+        rec = cleaned.get("records")
+        if isinstance(rec, dict):
+            rec = dict(rec)
+            for key in ("operators", "shifts", "manual_reasons"):
+                rec.pop(key, None)          # 已迁到 roster.json
+            cleaned["records"] = rec
+        write_json(self.app_path, cleaned)
         return self.app_path
+
+    # ------------------------------------------------------------ 主数据
+    def load_roster(self) -> Roster:
+        if self.roster_path.exists():
+            try:
+                return roster_from_dict(read_json(self.roster_path))
+            except Exception as exc:                       # noqa: BLE001
+                self.load_errors.append(
+                    (str(self.roster_path), f"{type(exc).__name__}: {exc}"))
+        return self._bootstrap_roster()
+
+    def save_roster(self, roster: Roster) -> Path:
+        errors = validate_roster(roster)
+        if errors:
+            raise ValueError("；".join(errors))
+        write_json(self.roster_path, roster_to_dict(roster))
+        return self.roster_path
 
     # ------------------------------------------------------------ 校验
     def validate(self, station: Station, recipe: Recipe | None,
@@ -321,6 +366,11 @@ class ConfigStore:
         if self.app_path.exists():
             try:
                 out[str(self.app_path)] = self.app_path.stat().st_mtime
+            except OSError:
+                pass
+        if self.roster_path.exists():
+            try:
+                out[str(self.roster_path)] = self.roster_path.stat().st_mtime
             except OSError:
                 pass
         return out

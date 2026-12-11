@@ -25,15 +25,25 @@ def main() -> int:
     calib = store.load_calibration("CL01")
     assert station and recipe and calib
     engine = DetectEngine(station, recipe, calib, store.load_app())
-    engine.set_records_identity("张三", "白班")
+    engine.set_records_identity("张三", "白班", "E001", "day")
     engine._begin_cycle_record(0.0)
+    engine._cycle_active = True
     assert engine._cycle_operator == "张三"
+    assert engine._cycle_operator_id == "E001"
     assert engine._cycle_shift == "白班"
-    engine.set_records_identity("李四", "夜班")
+    assert engine._cycle_shift_id == "day"
+    ident = engine.cycle_identity()
+    assert ident["operator"] == "张三" and ident["operator_id"] == "E001"
+    engine.set_records_identity("李四", "夜班", "E002", "night")
     assert engine._cycle_operator == "张三", "当前轮不应被中途改掉"
+    assert engine.cycle_identity()["operator"] == "张三"
     seq = SequenceFsm(compile_plan(recipe))
-    assert seq.confirm("s1", "遮挡补确认", "张三", 1.0, "白班")
+    assert seq.confirm("s1", "遮挡补确认", "张三", 1.0, "白班",
+                       operator_id="E001", shift_id="day",
+                       reason_code="occluded")
     assert seq.steps["s1"].manual_shift == "白班"
+    assert seq.steps["s1"].manual_by_id == "E001"
+    assert seq.steps["s1"].manual_reason_code == "occluded"
     print("  operator/shift stamping OK")
     failed, finished = [], []
     engine.failed.connect(failed.append)

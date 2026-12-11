@@ -11,10 +11,11 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QMessageBox, QPushButton,
-                               QScrollArea, QSpinBox, QTabWidget, QVBoxLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+                               QDoubleSpinBox, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QScrollArea,
+                               QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout,
                                QWidget)
 
 from scope.config.schema import (calibration_from_dict, read_json,
@@ -33,6 +34,121 @@ START_PAGES = [("live", "监控"), ("recipe", "配方"), ("calib", "配置台"),
                ("settings", "设置"), ("logs", "日志")]
 
 
+class _EditableIdentityCombo(QComboBox):
+    """大号可编辑下拉：候选来自主数据，也兼容旧的手输姓名。"""
+
+    def __init__(self, placeholder: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.NoInsert)
+        self.setFixedHeight(44)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setPlaceholderText(placeholder)
+        if self.lineEdit() is not None:
+            self.lineEdit().setPlaceholderText(placeholder)
+
+    def text(self) -> str:                     # 兼容旧的 QLineEdit 接口
+        return self.currentText().strip()
+
+    def setText(self, value: str) -> None:     # 兼容旧的 QLineEdit 接口
+        text = str(value or "").strip()
+        if not text:
+            self.setCurrentIndex(-1)
+            self.setEditText("")
+            return
+        self.setCurrentText(text)
+
+
+def _field_widget(label: str, widget: QWidget, hint: str = "") -> QWidget:
+    host = QWidget()
+    host.setObjectName("SettingsField")
+    box = QVBoxLayout(host)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(6)
+    name = QLabel(label)
+    name.setObjectName("SettingsFieldLabel")
+    box.addWidget(name)
+    box.addWidget(widget, 1)
+    if hint:
+        note = QLabel(hint)
+        note.setObjectName("SettingsFieldHint")
+        note.setWordWrap(True)
+        box.addWidget(note)
+    return host
+
+
+def _fields_grid(fields, columns: int = 2) -> QWidget:
+    host = QWidget()
+    host.setObjectName("SettingsRow")
+    grid = QGridLayout(host)
+    grid.setContentsMargins(0, 0, 0, 0)
+    grid.setHorizontalSpacing(16)
+    grid.setVerticalSpacing(14)
+    for index, field in enumerate(fields):
+        label, widget = field[0], field[1]
+        hint = field[2] if len(field) > 2 else ""
+        grid.addWidget(_field_widget(label, widget, hint),
+                       index // columns, index % columns)
+    for col in range(columns):
+        grid.setColumnStretch(col, 1)
+    return host
+
+
+def _toggle_grid(boxes, columns: int = 2) -> QWidget:
+    host = QWidget()
+    host.setObjectName("SettingsRow")
+    grid = QGridLayout(host)
+    grid.setContentsMargins(0, 0, 0, 0)
+    grid.setHorizontalSpacing(16)
+    grid.setVerticalSpacing(10)
+    for index, box in enumerate(boxes):
+        grid.addWidget(box, index // columns, index % columns)
+    for col in range(columns):
+        grid.setColumnStretch(col, 1)
+    return host
+
+
+def _page_desc(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("SettingsTabDesc")
+    label.setWordWrap(True)
+    return label
+
+
+def _dim_note(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("SettingsFieldHint")
+    label.setWordWrap(True)
+    return label
+
+
+class _SettingsCard(QFrame):
+    """设置页分区卡片：标题 + 说明 + 内容区。"""
+
+    def __init__(self, title: str, hint: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SettingsCard")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(12)
+        title_label = QLabel(title)
+        title_label.setObjectName("SettingsCardTitle")
+        root.addWidget(title_label)
+        if hint:
+            hint_label = QLabel(hint)
+            hint_label.setObjectName("SettingsCardHint")
+            hint_label.setWordWrap(True)
+            root.addWidget(hint_label)
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(14)
+        root.addLayout(self.body)
+
+    def add(self, widget: QWidget) -> QWidget:
+        self.body.addWidget(widget)
+        return widget
+
+
 class SettingsPage(PageBase):
     """app.json 的图形编辑器。"""
 
@@ -45,6 +161,7 @@ class SettingsPage(PageBase):
     def __init__(self, store, records: RecordStore, events: EventBus,
                  stop_engine=None, parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName("SettingsPage")
         self.store = store
         self.records = records
         self.events = events
@@ -52,17 +169,18 @@ class SettingsPage(PageBase):
         self._loading = False
         self._dirty = False
         self._cfg = copy.deepcopy(self.store.load_app())
+        self._roster = self.store.load_roster()
         self._build_ui()
         self._load_form(self._cfg)
 
     # ------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(18, 16, 18, 12)
+        root.setSpacing(10)
         bar = QHBoxLayout()
         title = QLabel("系统设置")
-        title.setStyleSheet("font-size:16px;font-weight:600;")
+        title.setObjectName("SettingsPageTitle")
         bar.addWidget(title)
         bar.addStretch(1)
         self.btn_save = QPushButton("保存设置")
@@ -75,12 +193,16 @@ class SettingsPage(PageBase):
         root.addLayout(bar)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("SettingsTabs")
+        self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._scroll(self._build_general()), "通用")
         self.tabs.addTab(self._scroll(self._build_run()), "运行")
         self.tabs.addTab(self._scroll(self._build_cycle()), "分件")
         self.tabs.addTab(self._scroll(self._build_alarm()), "记录与告警")
         self.tabs.addTab(self._scroll(self._build_storage()), "存储与备份")
         self.tabs.addTab(self._scroll(self._build_integration()), "通信集成")
+        self.tabs.tabBar().setUsesScrollButtons(True)
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
         root.addWidget(self.tabs, 1)
         self.status = QLabel("修改后点「保存设置」。标了「下次启动」的项不会影响正在运行的检测。")
         self.status.setProperty("role", "dim")
@@ -94,17 +216,15 @@ class SettingsPage(PageBase):
         scroll.setWidget(body)
         return scroll
 
-    @staticmethod
-    def _form(body: QWidget) -> QFormLayout:
-        layout = QFormLayout(body)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(9)
-        layout.setLabelAlignment(layout.labelAlignment())
-        return layout
-
     def _build_general(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc("界面、启动页与配置行为"))
+
+        card = _SettingsCard("界面", "语言、主题、默认启动页和精简值守入口")
         self.cb_language = QComboBox()
         self.cb_language.addItem("简体中文", "zh-CN")
         self.cb_language.setEnabled(False)
@@ -113,63 +233,89 @@ class SettingsPage(PageBase):
         self.cb_theme.setEnabled(False)
         self.btn_simplified = QPushButton("进入精简值守模式")
         self.btn_simplified.setProperty("role", "primary")
+        self.btn_simplified.setMaximumWidth(300)
         self.btn_simplified.clicked.connect(self.simplifiedRequested.emit)
         self.cb_start_page = QComboBox()
         for key, label in START_PAGES:
             self.cb_start_page.addItem(label, key)
+        card.add(_fields_grid([
+            ("语言", self.cb_language, "暂固定简体中文"),
+            ("主题", self.cb_theme, "当前固定浅色 E 方案"),
+        ], 2))
+        card.add(_field_widget("默认启动页", self.cb_start_page,
+                               "下次进入程序时打开该页"))
+        card.add(_field_widget("界面模式", self.btn_simplified,
+                               "只显示视频、工步和报警；退出在精简页右上角"))
+        root.addWidget(card)
+
+        behavior = _SettingsCard("配置行为", "配置文件变化后的处理方式")
         self.ck_hot_reload = QCheckBox("配置文件变化后自动重载（推荐）")
-        form.addRow("语言", self.cb_language)
-        form.addRow("主题", self._with_hint(self.cb_theme, "当前固定浅色 E 方案"))
-        form.addRow("界面模式", self._with_hint(
-            self.btn_simplified, "只显示视频、工步和报警；退出在精简页右上角"))
-        form.addRow("默认启动页", self.cb_start_page)
-        form.addRow("热重载", self.ck_hot_reload)
-        note = QLabel("语言/主题暂不开放切换；其余项保存后立即生效或按标注执行。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
+        behavior.add(_toggle_grid([self.ck_hot_reload], 1))
+        behavior.add(_dim_note("语言/主题暂不开放切换；其余项保存后立即生效或按标注执行。"))
+        root.addWidget(behavior)
+        root.addStretch(1)
+
         self.ck_hot_reload.toggled.connect(self._mark_dirty)
         self.cb_start_page.currentIndexChanged.connect(self._mark_dirty)
         return body
 
     def _build_run(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc("启动默认工位/配方、自动检测与默认画面"))
+
+        card = _SettingsCard("启动默认", "以下项在下次启动程序时生效")
         self.cb_default_station = QComboBox()
         self.cb_default_recipe = QComboBox()
         self.ck_auto_start = QCheckBox("启动程序后自动开始检测")
+        card.add(_fields_grid([
+            ("默认工位", self.cb_default_station, "下次启动生效"),
+            ("默认配方", self.cb_default_recipe, "下次启动生效"),
+        ], 2))
+        card.add(_toggle_grid([self.ck_auto_start], 1))
+        card.add(_dim_note(
+            "自动检测打开后无人值守启动即开始；日常操作建议保持关闭。\n"
+            "彩色/黑白识别模式在「工位 → 相机 → 识别模式」中按工位设置；"
+            "黑白为实验模式，含颜色专用工步的配方会提示复核。"))
+        root.addWidget(card)
+
+        view_card = _SettingsCard("画面", "进入监控页时的默认视图与叠加项")
         self.cb_view = QComboBox()
         for key, label in VIEW_OPTIONS:
             self.cb_view.addItem(label, key)
         self.overlay_boxes: dict[str, QCheckBox] = {}
-        row_overlay = QWidget()
-        h = QHBoxLayout(row_overlay)
-        h.setContentsMargins(0, 0, 0, 0)
+        boxes = []
         for key, label in OVERLAYS:
             box = QCheckBox(label)
             box.toggled.connect(self._mark_dirty)
             self.overlay_boxes[key] = box
-            h.addWidget(box)
-        h.addStretch(1)
-        form.addRow("默认工位", self._with_hint(self.cb_default_station, "下次启动生效"))
-        form.addRow("默认配方", self._with_hint(self.cb_default_recipe, "下次启动生效"))
-        form.addRow("自动检测", self._with_hint(self.ck_auto_start, "下次启动生效"))
-        form.addRow("默认视图", self.cb_view)
-        form.addRow("默认叠加项", row_overlay)
-        note = QLabel("自动检测打开后无人值守启动即开始；日常操作建议保持关闭。\n"
-                      "彩色/黑白识别模式在「工位 → 相机 → 识别模式」中按工位设置；"
-                      "黑白为实验模式，含颜色专用工步的配方会提示复核。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
-        for widget in (self.cb_default_station, self.cb_default_recipe, self.cb_view):
+            boxes.append(box)
+        view_card.add(_fields_grid([
+            ("默认视图", self.cb_view, "只影响监控页显示"),
+        ], 1))
+        view_card.add(_field_widget(
+            "默认叠加项", _toggle_grid(boxes, 3), "全部只影响显示，不改判定"))
+        root.addWidget(view_card)
+        root.addStretch(1)
+
+        for widget in (self.cb_default_station, self.cb_default_recipe,
+                       self.cb_view):
             widget.currentIndexChanged.connect(self._mark_dirty)
         self.ck_auto_start.toggled.connect(self._mark_dirty)
         return body
 
     def _build_cycle(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc("人工 / HTTP / 空场 / 流向四种分件方式"))
+
+        mode_card = _SettingsCard("分件方式", "决定一轮工件何时开始、何时收尾")
         self.cb_cycle_mode = QComboBox()
         self.cb_cycle_mode.addItem("人工分件（结束本件/下一件）", "manual")
         self.cb_cycle_mode.addItem("HTTP 外触发（PLC/边缘盒）", "http")
@@ -181,30 +327,33 @@ class SettingsPage(PageBase):
         self.sp_pre_roll.setDecimals(1)
         self.sp_pre_roll.setSuffix(" s")
         self.ck_auto_next = QCheckBox("本件完成后自动收尾并等待下一件")
+        mode_card.add(_field_widget("分件方式", self.cb_cycle_mode,
+                                    "HTTP / 空场 / 流向需要各自配置"))
+        mode_card.add(_fields_grid([
+            ("预录", self.sp_pre_roll, "开始触发前 N 秒画面补进录像开头"),
+        ], 1))
+        mode_card.add(_toggle_grid([self.ck_auto_next], 1))
+        root.addWidget(mode_card)
+
+        http_card = _SettingsCard("HTTP 触发", "PLC / 边缘盒通过 HTTP 开始或结束本件")
         self.ed_http_host = QLineEdit("127.0.0.1")
         self.sp_http_port = QSpinBox()
         self.sp_http_port.setRange(1, 65535)
         self.sp_http_port.setValue(8765)
         self.ed_http_token = QLineEdit()
         self.ed_http_token.setPlaceholderText("可留空；车间网络建议设置")
-        form.addRow("分件方式", self.cb_cycle_mode)
-        form.addRow("预录", self._with_hint(
-            self.sp_pre_roll, "开始触发前 N 秒画面会补进录像开头"))
-        form.addRow("自动收尾", self.ck_auto_next)
-        note = QLabel(
-            "HTTP 触发端点：POST /cycle/start、POST /cycle/end，"
-            "GET /status 查询状态；token 非空时带 X-Scope-Token 头。"
-            "服务随「开始检测」启动，停止检测时关闭。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
-        form.addRow("监听地址", self.ed_http_host)
-        form.addRow("端口", self.sp_http_port)
-        form.addRow("Token", self.ed_http_token)
+        http_card.add(_fields_grid([
+            ("监听地址", self.ed_http_host),
+            ("端口", self.sp_http_port),
+        ], 2))
+        http_card.add(_field_widget("Token", self.ed_http_token,
+                                    "非空时请求带 X-Scope-Token 头"))
+        http_card.add(_dim_note(
+            "端点：POST /cycle/start、POST /cycle/end，GET /status 查询状态。"
+            "服务随「开始检测」启动，停止检测时关闭。"))
+        root.addWidget(http_card)
 
-        empty_label = QLabel("空场自动识别")
-        empty_label.setStyleSheet("font-weight:600;padding-top:8px;")
-        form.addRow(empty_label, QWidget())
+        empty_card = _SettingsCard("空场自动识别", "按矫正视图与空场基准的差异自动分件")
         self.sp_empty_diff = QDoubleSpinBox()
         self.sp_empty_diff.setRange(0.1, 255.0)
         self.sp_empty_diff.setSingleStep(0.5)
@@ -219,23 +368,21 @@ class SettingsPage(PageBase):
         self.lb_empty_ref.setWordWrap(True)
         self.lb_empty_ref.setProperty("role", "mono")
         self.btn_capture_empty = QPushButton("采集当前空场基准")
+        self.btn_capture_empty.setMaximumWidth(300)
         self.btn_capture_empty.clicked.connect(
             lambda: self.captureEmptyRequested.emit())
-        form.addRow("差异阈值", self._with_hint(
-            self.sp_empty_diff, "矫正视图与空场基准的平均绝对差"))
-        form.addRow("确认有件", self.sp_present_frames)
-        form.addRow("确认空场", self.sp_absent_frames)
-        form.addRow("基准图", self.lb_empty_ref)
-        form.addRow("", self.btn_capture_empty)
-        tip = QLabel("采集前请先开始检测，并确保工位上没有工件；"
-                     "改完点「保存设置」，下次开始检测生效。")
-        tip.setWordWrap(True)
-        tip.setProperty("role", "dim")
-        form.addRow("", tip)
+        empty_card.add(_fields_grid([
+            ("差异阈值", self.sp_empty_diff, "矫正视图与空场基准的平均绝对差"),
+            ("确认有件", self.sp_present_frames),
+            ("确认空场", self.sp_absent_frames),
+        ], 3))
+        empty_card.add(_field_widget("基准图", self.lb_empty_ref,
+                                     "采集前请先开始检测，并确保工位上没有工件"))
+        empty_card.add(self.btn_capture_empty)
+        empty_card.add(_dim_note("改完点「保存设置」，下次开始检测生效。"))
+        root.addWidget(empty_card)
 
-        flow_label = QLabel("流向分件（方向 + 到位防呆）")
-        flow_label.setStyleSheet("font-weight:600;padding-top:8px;")
-        form.addRow(flow_label, QWidget())
+        flow_card = _SettingsCard("流向分件", "方向 + 到位防呆；产品未完整进入不建件")
         self.cb_flow_dir = QComboBox()
         for key, label in (("ltr", "左→右"), ("rtl", "右→左"),
                            ("ttb", "上→下"), ("btt", "下→上"),
@@ -285,39 +432,39 @@ class SettingsPage(PageBase):
             lambda: self.captureFlowRequested.emit())
         self.btn_flow_window = QPushButton("恢复自动检测窗")
         self.btn_flow_window.clicked.connect(self._restore_flow_window)
-        form.addRow("来料方向", self.cb_flow_dir)
-        form.addRow("方向防呆", self.cb_flow_check)
-        form.addRow("到位方式", self.cb_flow_arrive)
-        form.addRow("静止时间", self._with_hint(
-            self.sp_flow_hold, "仅“静止稳定后建件”生效"))
-        form.addRow("方向容差", self._with_hint(
-            self.sp_flow_angle, "位移与配置方向的最大夹角"))
-        form.addRow("最小位移", self._with_hint(
-            self.sp_flow_travel, "不足则记“方向未知”，不硬判错"))
-        form.addRow("到位面积", self._with_hint(
-            self.sp_flow_area, "前景面积 / 检测窗面积"))
-        form.addRow("检测窗外扩", self.sp_flow_pad)
-        form.addRow("到位超时", self._with_hint(
-            self.sp_flow_arrive_timeout, "有件但一直不到位，只报警不放行"))
-        form.addRow("离开超时", self._with_hint(
-            self.sp_flow_exit_timeout, "本件已收尾但一直不消失"))
-        form.addRow("检测窗", self.lb_flow_window)
-        form.addRow("基准图", self.lb_flow_ref)
+        flow_card.add(_fields_grid([
+            ("来料方向", self.cb_flow_dir),
+            ("方向防呆", self.cb_flow_check),
+            ("到位方式", self.cb_flow_arrive),
+        ], 2))
+        flow_card.add(_fields_grid([
+            ("静止时间", self.sp_flow_hold, "仅“静止稳定后建件”生效"),
+            ("方向容差", self.sp_flow_angle, "位移与配置方向的最大夹角"),
+            ("最小位移", self.sp_flow_travel, "不足则记“方向未知”，不硬判错"),
+            ("到位面积", self.sp_flow_area, "前景面积 / 检测窗面积"),
+            ("检测窗外扩", self.sp_flow_pad),
+            ("到位超时", self.sp_flow_arrive_timeout,
+             "有件但一直不到位，只报警不放行"),
+            ("离开超时", self.sp_flow_exit_timeout,
+             "本件已收尾但一直不消失"),
+        ], 2))
+        flow_card.add(_field_widget("检测窗", self.lb_flow_window,
+                                    "采集基准后固定；「恢复自动检测窗」可重来"))
+        flow_card.add(_field_widget("基准图", self.lb_flow_ref))
         flow_btns = QWidget()
+        flow_btns.setObjectName("SettingsRow")
         hf = QHBoxLayout(flow_btns)
         hf.setContentsMargins(0, 0, 0, 0)
+        hf.setSpacing(8)
         hf.addWidget(self.btn_capture_flow)
         hf.addWidget(self.btn_flow_window)
         hf.addStretch(1)
-        form.addRow("", flow_btns)
-        flow_tip = QLabel(
-            "先用「开始检测」看到画面，清空检测窗后采集基准；基准与检测窗会一起"
-            "固定（固定后「检测窗外扩」不再生效，点「恢复自动检测窗」可重来）。"
+        flow_card.add(flow_btns)
+        flow_card.add(_dim_note(
             "产品未完整进入/方向不符/上一件未离开时不会建件；"
-            "提前离开记「未完成」，不会记 OK。")
-        flow_tip.setWordWrap(True)
-        flow_tip.setProperty("role", "dim")
-        form.addRow("", flow_tip)
+            "提前离开记「未完成」，不会记 OK。"))
+        root.addWidget(flow_card)
+        root.addStretch(1)
 
         for widget in (self.sp_pre_roll, self.sp_empty_diff,
                        self.sp_present_frames, self.sp_absent_frames,
@@ -337,11 +484,43 @@ class SettingsPage(PageBase):
 
     def _build_alarm(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
-        self.ed_operator = QLineEdit()
-        self.ed_operator.setPlaceholderText("写入每轮记录，可留空")
-        self.ed_shift = QLineEdit()
-        self.ed_shift.setPlaceholderText("如：白班 / 夜班")
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc(
+            "当班身份与主数据、记录保留、工步确认帧、报警与录像"))
+
+        identity = _SettingsCard(
+            "身份与主数据", "当班身份写入每轮记录；主数据供人工确认弹窗点选")
+        self.ed_operator = _EditableIdentityCombo("选择或输入操作员")
+        self.ed_shift = _EditableIdentityCombo("选择或输入班次")
+        identity.add(_fields_grid([
+            ("当班操作员", self.ed_operator,
+             "开件时锁定；匹配主数据时同时写入 operator_id"),
+            ("当班班次", self.ed_shift,
+             "开件时锁定；匹配主数据时同时写入 shift_id"),
+        ], 2))
+        roster_row = QWidget()
+        roster_row.setObjectName("SettingsRow")
+        hr = QHBoxLayout(roster_row)
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.setSpacing(10)
+        self.lb_roster = QLabel("")
+        self.lb_roster.setProperty("role", "dim")
+        self.lb_roster.setToolTip(
+            "人工确认弹窗只显示启用项；没有操作员时给「未指定」")
+        self.btn_roster = QPushButton("编辑人员/班次/原因…")
+        self.btn_roster.setProperty("role", "tool")
+        self.btn_roster.setToolTip("主数据保存在 config/roster.json")
+        self.btn_roster.clicked.connect(self._edit_roster)
+        hr.addWidget(self.lb_roster)
+        hr.addStretch(1)
+        hr.addWidget(self.btn_roster)
+        identity.add(roster_row)
+        root.addWidget(identity)
+
+        retention = _SettingsCard("记录保留", "按结果分保留期；0 表示不自动清理")
         self.sp_retention = QSpinBox()
         self.sp_retention.setRange(0, 3650)
         self.sp_retention.setSuffix(" 天")
@@ -350,12 +529,37 @@ class SettingsPage(PageBase):
         self.sp_retention_ng.setRange(0, 3650)
         self.sp_retention_ng.setSuffix(" 天")
         self.sp_retention_ng.setSpecialValueText("不自动清理")
+        self.sp_max_total_gb = QDoubleSpinBox()
+        self.sp_max_total_gb.setRange(0.0, 100000.0)
+        self.sp_max_total_gb.setSingleStep(10.0)
+        self.sp_max_total_gb.setDecimals(1)
+        self.sp_max_total_gb.setSuffix(" GB")
+        self.sp_max_total_gb.setSpecialValueText("不限制")
+        retention.add(_fields_grid([
+            ("OK 保留", self.sp_retention, "按结果分保留期"),
+            ("NG 保留", self.sp_retention_ng, "NG/中断/未完成/试跑"),
+        ], 2))
+        retention.add(_field_widget(
+            "记录目录上限", self.sp_max_total_gb,
+            "含录像/详情/信号；超出从最旧 OK 清理"))
+        root.addWidget(retention)
+
+        thumbs = _SettingsCard(
+            "工步确认帧", "每工步首次判定时留一张小图；默认关闭，不参与判定")
         self.ck_thumbs = QCheckBox("保存工步确认帧")
         self.sp_thumb_px = QSpinBox()
         self.sp_thumb_px.setRange(80, 480)
         self.sp_thumb_px.setSingleStep(20)
         self.sp_thumb_px.setSuffix(" px")
         self.ck_thumb_ng_full = QCheckBox("NG 保存整帧")
+        thumbs.add(_toggle_grid([self.ck_thumbs], 1))
+        thumbs.add(_fields_grid([
+            ("缩略图长边", self.sp_thumb_px, "只影响追溯页显示，不改判定"),
+        ], 1))
+        thumbs.add(_toggle_grid([self.ck_thumb_ng_full], 1))
+        root.addWidget(thumbs)
+
+        alarms = _SettingsCard("报警", "报警类型、提示方式与冷却/持续提醒")
         self.ck_alarm_cycle = QCheckBox("节拍超时")
         self.ck_alarm_step = QCheckBox("工步超时 / 容差 NG")
         self.ck_alarm_track = QCheckBox("跟踪丢失")
@@ -377,12 +581,36 @@ class SettingsPage(PageBase):
         self.sp_repeat_notice.setSuffix(" s")
         self.sp_repeat_notice.setSpecialValueText("不再提醒")
         self.ck_critical_bypass = QCheckBox("critical 始终提示")
+        alarms.add(_field_widget(
+            "触发类型", _toggle_grid(
+                [self.ck_alarm_cycle, self.ck_alarm_step, self.ck_alarm_track,
+                 self.ck_alarm_clip, self.ck_alarm_disk], 2)))
+        alarms.add(_field_widget(
+            "提示方式", _toggle_grid([self.ck_sound, self.ck_critical_bypass], 2)))
+        alarms.add(_fields_grid([
+            ("浮层时长", self.sp_toast, "0 = 不弹浮层"),
+            ("报警冷却", self.sp_alarm_cooldown,
+             "同类报警在该窗口内只提示一次；0=关闭"),
+            ("持续提醒", self.sp_repeat_notice,
+             "条件持续存在时，每隔这么久再提示一次"),
+        ], 2))
+        root.addWidget(alarms)
+
+        output = _SettingsCard("视频输出", "全程录像用于调试，下次开始检测生效")
         self.ck_record = QCheckBox("录制带叠加的检测视频")
         self.ed_out_dir = QLineEdit("out")
         self.sp_out_scale = QDoubleSpinBox()
         self.sp_out_scale.setRange(0.25, 1.0)
         self.sp_out_scale.setSingleStep(0.05)
         self.sp_out_scale.setDecimals(2)
+        output.add(_toggle_grid([self.ck_record], 1))
+        output.add(_field_widget("输出目录", self.ed_out_dir))
+        output.add(_fields_grid([
+            ("输出缩放", self.sp_out_scale, "1.00 = 原分辨率"),
+        ], 1))
+        root.addWidget(output)
+
+        clip = _SettingsCard("逐件录像", "每个视角一个 mp4；旁路写盘，不参与判定")
         self.ck_clip = QCheckBox("逐件录像（每个视角一个 mp4）")
         self.cb_clip_policy = QComboBox()
         self.cb_clip_policy.addItem("全部", "all")
@@ -411,84 +639,61 @@ class SettingsPage(PageBase):
         self.sp_clip_max_mb = QSpinBox()
         self.sp_clip_max_mb.setRange(50, 20000)
         self.sp_clip_max_mb.setSuffix(" MB")
-        form.addRow("操作员", self._with_hint(self.ed_operator,
-                                            "自动写入每条记录"))
-        form.addRow("班次", self._with_hint(self.ed_shift,
-                                          "自动写入每条记录"))
-        form.addRow("OK 保留", self._with_hint(self.sp_retention, "按结果分保留期"))
-        form.addRow("NG 保留", self._with_hint(self.sp_retention_ng,
-                                               "NG/中断/未完成/试跑"))
-        form.addRow("确认帧", self._with_hint(
-            self.ck_thumbs, "每工步首次判定时留一张小图；默认关闭，不参与判定"))
-        form.addRow("缩略图长边", self._with_hint(
-            self.sp_thumb_px, "只影响追溯页显示，不改判定"))
-        form.addRow("NG 整帧", self._with_hint(
-            self.ck_thumb_ng_full, "NG 时保存整帧缩略图；关闭则仍按 ROI 裁剪"))
-        form.addRow("报警类型", self._checks_row(
-            self.ck_alarm_cycle, self.ck_alarm_step, self.ck_alarm_track))
-        form.addRow("录像/存储", self._checks_row(
-            self.ck_alarm_clip, self.ck_alarm_disk))
-        form.addRow("浮层时长", self.sp_toast)
-        form.addRow("声音", self.ck_sound)
-        form.addRow("报警冷却", self._with_hint(
-            self.sp_alarm_cooldown, "同类报警在该窗口内只提示一次；0=关闭"))
-        form.addRow("持续提醒", self._with_hint(
-            self.sp_repeat_notice, "条件持续存在时，每隔这么久再提示一次"))
-        form.addRow("critical", self.ck_critical_bypass)
-        out_label = QLabel("视频输出")
-        out_label.setStyleSheet("font-weight:600;padding-top:8px;")
-        form.addRow(out_label, QWidget())
-        form.addRow("全程录像", self._with_hint(self.ck_record, "下次开始检测生效"))
-        form.addRow("输出目录", self.ed_out_dir)
-        form.addRow("输出缩放", self.sp_out_scale)
-        clip_label = QLabel("逐件录像")
-        clip_label.setStyleSheet("font-weight:600;padding-top:8px;")
-        form.addRow(clip_label, QWidget())
-        form.addRow("启用", self._with_hint(
-            self.ck_clip, "旁路写盘，不参与判定；下次开始检测生效"))
+        clip.add(_toggle_grid([self.ck_clip], 1))
         policy_row = QWidget()
+        policy_row.setObjectName("SettingsRow")
         hp = QHBoxLayout(policy_row)
         hp.setContentsMargins(0, 0, 0, 0)
+        hp.setSpacing(8)
         hp.addWidget(self.cb_clip_policy)
         hp.addWidget(QLabel("每"))
         hp.addWidget(self.sp_clip_sample)
         hp.addWidget(QLabel("件"))
         hp.addStretch(1)
-        form.addRow("保存策略", policy_row)
+        clip.add(_field_widget("保存策略", policy_row, "全部 / 仅 NG / 抽样"))
         quality_row = QWidget()
+        quality_row.setObjectName("SettingsRow")
         hq = QHBoxLayout(quality_row)
         hq.setContentsMargins(0, 0, 0, 0)
+        hq.setSpacing(8)
         hq.addWidget(QLabel("缩放"))
         hq.addWidget(self.sp_clip_scale)
         hq.addWidget(QLabel("帧率"))
         hq.addWidget(self.sp_clip_fps)
         hq.addWidget(self.cb_clip_codec)
         hq.addStretch(1)
-        form.addRow("画质", quality_row)
+        clip.add(_field_widget("画质", quality_row, "缩放 / 帧率 / 编码"))
         tail_row = QWidget()
+        tail_row.setObjectName("SettingsRow")
         ht = QHBoxLayout(tail_row)
         ht.setContentsMargins(0, 0, 0, 0)
+        ht.setSpacing(8)
         ht.addWidget(QLabel("后录"))
         ht.addWidget(self.sp_post_roll)
         ht.addWidget(QLabel("单件上限"))
         ht.addWidget(self.sp_clip_max_mb)
         ht.addStretch(1)
-        form.addRow("收尾", tail_row)
-        note = QLabel("逐件录像存到 records/<日期>/<记录ID>.mp4；多相机时主视角用该名，"
-                      "其他视角追加 .<相机ID>.mp4，追溯页可切换视角播放。"
-                      "全程录像用于调试，两者可独立开关；录像写入独立线程，"
-                      "编码失败只降级录像，不影响检测。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
+        clip.add(_field_widget("收尾", tail_row, "后录与单件大小上限"))
+        clip.add(_dim_note(
+            "逐件录像存到 records/<日期>/<记录ID>.mp4；多相机时主视角用该名，"
+            "其他视角追加 .<相机ID>.mp4，追溯页可切换视角播放。"
+            "全程录像用于调试，两者可独立开关；录像写入独立线程，"
+            "编码失败只降级录像，不影响检测。"))
+        root.addWidget(clip)
+        root.addStretch(1)
+
         for widget in (self.ed_operator, self.ed_shift, self.ed_out_dir):
-            widget.textChanged.connect(self._mark_dirty)
+            if isinstance(widget, _EditableIdentityCombo):
+                widget.editTextChanged.connect(self._mark_dirty)
+            else:
+                widget.textChanged.connect(self._mark_dirty)
         for widget in (self.sp_retention, self.sp_retention_ng, self.sp_toast,
                        self.sp_thumb_px, self.sp_alarm_cooldown,
                        self.sp_repeat_notice,
                        self.sp_out_scale, self.sp_clip_sample,
                        self.sp_clip_scale, self.sp_clip_fps,
-                       self.sp_post_roll, self.sp_clip_max_mb):
+                       self.sp_post_roll, self.sp_clip_max_mb,
+                       self.sp_max_total_gb):
             widget.valueChanged.connect(self._mark_dirty)
         for box in (self.ck_alarm_cycle, self.ck_alarm_step, self.ck_alarm_track,
                     self.ck_alarm_clip, self.ck_alarm_disk,
@@ -505,15 +710,23 @@ class SettingsPage(PageBase):
 
     def _build_storage(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc("目录、容量治理与配置备份"))
+
+        dirs = _SettingsCard("目录", "记录与日志的实际落盘位置")
         self.lb_records = QLabel(str(self.records.root))
         self.lb_logs = QLabel(str(self.events.root))
         for label in (self.lb_records, self.lb_logs):
             label.setWordWrap(True)
             label.setProperty("role", "mono")
         row_open = QWidget()
+        row_open.setObjectName("SettingsRow")
         h = QHBoxLayout(row_open)
         h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
         btn_rec = QPushButton("打开记录目录")
         btn_rec.clicked.connect(lambda: self._open_path(self.records.root))
         btn_log = QPushButton("打开日志目录")
@@ -521,37 +734,46 @@ class SettingsPage(PageBase):
         h.addWidget(btn_rec)
         h.addWidget(btn_log)
         h.addStretch(1)
-        form.addRow("记录目录", self.lb_records)
-        form.addRow("日志目录", self.lb_logs)
-        form.addRow("", row_open)
+        dirs.add(_field_widget("记录目录", self.lb_records))
+        dirs.add(_field_widget("日志目录", self.lb_logs))
+        dirs.add(row_open)
+        root.addWidget(dirs)
 
+        capacity = _SettingsCard(
+            "容量与清理", "低于最小空闲跳过录像；超出上限从最旧 OK 清理")
         self.sp_min_free_gb = QDoubleSpinBox()
         self.sp_min_free_gb.setRange(0.0, 10000.0)
         self.sp_min_free_gb.setSingleStep(0.5)
         self.sp_min_free_gb.setDecimals(1)
         self.sp_min_free_gb.setSuffix(" GB")
-        self.sp_max_total_gb = QDoubleSpinBox()
-        self.sp_max_total_gb.setRange(0.0, 100000.0)
-        self.sp_max_total_gb.setSingleStep(10.0)
-        self.sp_max_total_gb.setDecimals(1)
-        self.sp_max_total_gb.setSuffix(" GB")
-        self.sp_max_total_gb.setSpecialValueText("不限制")
-        form.addRow("录像最小空闲", self._with_hint(
-            self.sp_min_free_gb, "低于此值跳过录像并报警"))
-        form.addRow("记录目录上限", self._with_hint(
-            self.sp_max_total_gb, "含录像/详情/信号；超出从最旧 OK 清理"))
         self.lb_storage_stats = QLabel("—")
         self.lb_storage_stats.setWordWrap(True)
         self.lb_storage_stats.setProperty("role", "mono")
         self.lb_estimate = QLabel("—")
         self.lb_estimate.setWordWrap(True)
         self.lb_estimate.setProperty("role", "dim")
-        form.addRow("当前占用", self.lb_storage_stats)
-        form.addRow("容量估算", self.lb_estimate)
+        capacity.add(_fields_grid([
+            ("录像最小空闲", self.sp_min_free_gb, "低于此值跳过录像并报警"),
+        ], 1))
+        capacity.add(_field_widget("当前占用", self.lb_storage_stats))
+        capacity.add(_field_widget("容量估算", self.lb_estimate))
+        row_clean = QWidget()
+        row_clean.setObjectName("SettingsRow")
+        hc = QHBoxLayout(row_clean)
+        hc.setContentsMargins(0, 0, 0, 0)
+        self.btn_cleanup = QPushButton("按保留天数清理旧记录/日志")
+        self.btn_cleanup.clicked.connect(self._cleanup)
+        hc.addWidget(self.btn_cleanup)
+        hc.addStretch(1)
+        capacity.add(row_clean)
+        root.addWidget(capacity)
 
+        backup = _SettingsCard("配置备份", "备份/恢复 config/；恢复前会先停检测")
         row_backup = QWidget()
+        row_backup.setObjectName("SettingsRow")
         hb = QHBoxLayout(row_backup)
         hb.setContentsMargins(0, 0, 0, 0)
+        hb.setSpacing(8)
         btn_backup = QPushButton("备份 config/")
         btn_backup.clicked.connect(self._backup_config)
         btn_restore = QPushButton("从备份恢复…")
@@ -560,24 +782,17 @@ class SettingsPage(PageBase):
         hb.addWidget(btn_backup)
         hb.addWidget(btn_restore)
         hb.addStretch(1)
-        form.addRow("配置备份", row_backup)
+        backup.add(row_backup)
         self.lb_backup = QLabel("")
         self.lb_backup.setProperty("role", "dim")
-        form.addRow("", self.lb_backup)
+        self.lb_backup.setWordWrap(True)
+        backup.add(self.lb_backup)
+        backup.add(_dim_note(
+            "恢复配置会先停检测，并把当前 config/ 再备份一份；"
+            "只覆盖压缩包里存在的文件，不删除额外配置。"))
+        root.addWidget(backup)
+        root.addStretch(1)
 
-        row_clean = QWidget()
-        hc = QHBoxLayout(row_clean)
-        hc.setContentsMargins(0, 0, 0, 0)
-        self.btn_cleanup = QPushButton("按保留天数清理旧记录/日志")
-        self.btn_cleanup.clicked.connect(self._cleanup)
-        hc.addWidget(self.btn_cleanup)
-        hc.addStretch(1)
-        form.addRow("清理", row_clean)
-        note = QLabel("恢复配置会先停检测，并把当前 config/ 再备份一份；"
-                      "只覆盖压缩包里存在的文件，不删除额外配置。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
         for widget in (self.sp_min_free_gb, self.sp_max_total_gb):
             widget.valueChanged.connect(self._mark_dirty)
             widget.valueChanged.connect(self._update_storage_labels)
@@ -585,41 +800,66 @@ class SettingsPage(PageBase):
 
     def _build_integration(self) -> QWidget:
         body = QWidget()
-        form = self._form(body)
-        for label, text in (("MQTT", "预留：检测结果/报警上报"),
-                            ("OPC UA", "预留：与 PLC 交互"),
-                            ("PLC IO", "预留：到位/放行硬触发"),
-                            ("HTTP", "预留：MES 结果回传")):
-            row = QLabel(f"{text}（未实现）")
-            row.setStyleSheet(f"color:{theme.DIM};")
-            form.addRow(label, row)
-        note = QLabel("通信集成不在本次四页范围内；这里只保留位置，不提供假开关。")
-        note.setWordWrap(True)
-        note.setProperty("role", "dim")
-        form.addRow("", note)
+        body.setObjectName("SettingsBody")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        root.addWidget(_page_desc("外部系统对接预留"))
+        card = _SettingsCard("外部系统对接", "本期只保留位置，不提供假开关")
+        for label, text in (("MQTT", "检测结果/报警上报"),
+                            ("OPC UA", "与 PLC 交互"),
+                            ("PLC IO", "到位/放行硬触发"),
+                            ("HTTP", "MES 结果回传")):
+            card.add(_dim_note(f"{label} · {text}（未实现）"))
+        card.add(_dim_note("通信集成不在本期范围内；后续接入时再补真实配置项。"))
+        root.addWidget(card)
+        root.addStretch(1)
         return body
+    def _update_roster_summary(self) -> None:
+        if not hasattr(self, "lb_roster"):
+            return
+        self.lb_roster.setText(
+            f"人员 {len(self._roster.active_operators())} · "
+            f"班次 {len(self._roster.active_shifts())} · "
+            f"原因 {len(self._roster.active_reasons())}")
 
-    @staticmethod
-    def _with_hint(widget: QWidget, hint: str) -> QWidget:
-        host = QWidget()
-        h = QHBoxLayout(host)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.addWidget(widget)
-        label = QLabel(hint)
-        label.setProperty("role", "dim")
-        h.addWidget(label)
-        h.addStretch(1)
-        return host
+    def _fill_identity_choices(self) -> None:
+        """刷新当班身份下拉；保留当前已输入值，不触发脏标记。"""
+        if not hasattr(self, "ed_operator"):
+            return
+        pairs = (
+            (self.ed_operator,
+             [e.name for e in self._roster.active_operators()]),
+            (self.ed_shift,
+             [e.name for e in self._roster.active_shifts()]),
+        )
+        for combo, names in pairs:
+            current = combo.currentText().strip()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            combo.setCurrentIndex(-1)
+            combo.setEditText(current)
+            combo.blockSignals(False)
 
-    @staticmethod
-    def _checks_row(*boxes: QCheckBox) -> QWidget:
-        host = QWidget()
-        h = QHBoxLayout(host)
-        h.setContentsMargins(0, 0, 0, 0)
-        for box in boxes:
-            h.addWidget(box)
-        h.addStretch(1)
-        return host
+    def reload_roster_external(self) -> None:
+        """外部改了 roster.json：没有未保存修改时才接管。"""
+        if self._dirty:
+            return
+        self._roster = self.store.load_roster()
+        self._update_roster_summary()
+        self._fill_identity_choices()
+
+    def _edit_roster(self) -> None:
+        from ..dialogs.roster import RosterDialog
+        dialog = RosterDialog(self._roster, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._roster = dialog.roster()
+        self._update_roster_summary()
+        self._fill_identity_choices()
+        self._mark_dirty()
+        self.status.setText("主数据已修改 · 点「保存设置」后写入 roster.json")
 
     # ------------------------------------------------------------ 载入/保存
     def refresh_choices(self) -> None:
@@ -694,8 +934,10 @@ class SettingsPage(PageBase):
             self.lb_flow_ref.setText(str(flow.get("ref") or "未设置"))
             self._flow_window_cfg = list(flow.get("window") or [])
             self._update_flow_window_label()
+            self._fill_identity_choices()
             self.ed_operator.setText(str(rec.get("operator", "")))
             self.ed_shift.setText(str(rec.get("shift", "")))
+            self._update_roster_summary()
             legacy = int(rec.get("retention_days", 0) or 0)
             self.sp_retention.setValue(int(rec.get("retention_ok_days", legacy) or 0))
             self.sp_retention_ng.setValue(int(rec.get("retention_ng_days", legacy) or 0))
@@ -777,6 +1019,9 @@ class SettingsPage(PageBase):
         cyc.setdefault("empty_ref", "")
         rec["operator"] = self.ed_operator.text().strip()
         rec["shift"] = self.ed_shift.text().strip()
+        # 名单已迁到 roster.json；保存时清掉旧 app.json 里的重复键
+        for key in ("operators", "shifts", "manual_reasons"):
+            rec.pop(key, None)
         rec["retention_ok_days"] = int(self.sp_retention.value())
         rec["retention_ng_days"] = int(self.sp_retention_ng.value())
         rec["retention_days"] = max(int(self.sp_retention.value()),
@@ -812,11 +1057,18 @@ class SettingsPage(PageBase):
         return cfg
 
     def save(self) -> bool:
+        from scope.config.roster import validate_roster
+        errors = validate_roster(self._roster)
+        if errors:
+            QMessageBox.warning(self, "保存设置",
+                                "主数据有误：\n\n" + "\n".join(errors[:8]))
+            return False
         cfg = self._collect()
         try:
+            self.store.save_roster(self._roster)
             self.store.save_app(cfg)
             self.store.mark_clean()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "保存设置", f"写入失败：{exc}")
             return False
         self._cfg = cfg
@@ -833,7 +1085,8 @@ class SettingsPage(PageBase):
     def _restore_defaults(self) -> None:
         from scope.config.store import DEFAULT_APP
         if QMessageBox.question(self, "恢复默认",
-                                "把界面设置恢复为默认值？不会动工位/配方/标定。",
+                                "把界面设置恢复为默认值？不会动工位/配方/标定，"
+                                "也不会动人员/班次/原因主数据。",
                                 QMessageBox.Yes | QMessageBox.No,
                                 QMessageBox.No) != QMessageBox.Yes:
             return
@@ -965,6 +1218,7 @@ class SettingsPage(PageBase):
             shutil.rmtree(tmp, ignore_errors=True)
         self.store.mark_clean()
         self._cfg = copy.deepcopy(self.store.load_app())
+        self._roster = self.store.load_roster()
         self._load_form(self._cfg)
         self.status.setText(f"已恢复 {copied} 个配置文件；请重新开始检测。")
         if self.events is not None:
@@ -1074,9 +1328,10 @@ class SettingsPage(PageBase):
         return self.save()
 
     def revert_pending(self) -> bool:
-        """放弃未保存修改：从 app.json 重新载入并重建表单。"""
+        """放弃未保存修改：从 app.json / roster.json 重新载入并重建表单。"""
         try:
             self._cfg = copy.deepcopy(self.store.load_app())
+            self._roster = self.store.load_roster()
             self._load_form(self._cfg)
         except Exception:
             return False

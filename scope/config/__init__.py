@@ -13,6 +13,9 @@ from .schema import (DETECTOR_SPECS, FUSION_MODES, GATE_MODES, SCHEMA_VERSION,
                      step_view_ids, strip_step_prefix, validate_recipe,
                      validate_station)
 from .store import ConfigStore
+from .roster import (OTHER_CODE, OperatorEntry, ReasonEntry, Roster,
+                     ShiftEntry, default_roster, roster_from_dict,
+                     roster_to_dict, validate_roster)
 
 __all__ = [
     "DETECTOR_SPECS", "FUSION_MODES", "GATE_MODES", "SCHEMA_VERSION", "Calibration",
@@ -23,4 +26,6 @@ __all__ = [
     "default_params", "detector_label", "normalize_gate_mode", "param_specs",
     "step_view_ids", "strip_step_prefix", "validate_recipe", "validate_station",
     "ConfigStore",
+    "OTHER_CODE", "OperatorEntry", "ReasonEntry", "Roster", "ShiftEntry",
+    "default_roster", "roster_from_dict", "roster_to_dict", "validate_roster",
 ]

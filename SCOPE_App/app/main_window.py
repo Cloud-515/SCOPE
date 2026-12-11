@@ -68,8 +68,14 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.store = store
         self.app_cfg = app_cfg or self.store.load_app()
-        self.autostart = autostart
+        self.roster = self.store.load_roster()
+        self._identity_operator = ""
+        self._identity_shift = ""
+        self._identity_operator_id = ""
+        self._identity_shift_id = ""
         self.engine: DetectEngine | None = None
+        self._sync_records_identity()
+        self.autostart = autostart
         self.station = None
         self.recipe = None
         self.calib = None
@@ -646,6 +652,10 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:                     # noqa: N802
         super().resizeEvent(event)
+        # 构造期 showMaximized()/布局激活也会触发 resize；此时顶栏和 Toast
+        # 还没建出来，直接跳过，等 UI 建完后的 resize 再排版。
+        if not hasattr(self, "_toast"):
+            return
         self._apply_topbar_compact()
         if self._toast.isVisible():
             self._toast.move(max(10, self.width() - self._toast.width() - 26), 62)
@@ -1164,11 +1174,8 @@ class MainWindow(QMainWindow):
     def _apply_app_settings(self, cfg: dict) -> None:
         self.app_cfg = cfg or self.app_cfg
         self.cycle_recorder.set_app_cfg(self.app_cfg)
-        rec_cfg = self.app_cfg.get("records") or {}
-        if self.engine is not None:
-            self.engine.set_records_identity(
-                str(rec_cfg.get("operator", "") or ""),
-                str(rec_cfg.get("shift", "") or ""))
+        self.roster = self.store.load_roster()
+        self._sync_records_identity()
         live = self.app_cfg.get("live") or {}
         view = str(live.get("view", "raw"))
         overlay = live.get("overlay") or {}
@@ -1178,6 +1185,23 @@ class MainWindow(QMainWindow):
             self.engine.set_view(view)
             self.engine.set_display(**overlay)
         self._log("系统设置已应用", source="CONFIG", kind="app_applied")
+
+    def _sync_records_identity(self) -> None:
+        """把 app.json 默认身份解析成主数据里的显示名 + ID，交给引擎锁存。"""
+        rec_cfg = self.app_cfg.get("records") or {}
+        operator = str(rec_cfg.get("operator", "") or "").strip()
+        shift = str(rec_cfg.get("shift", "") or "").strip()
+        op = self.roster.operator(operator)
+        sh = self.roster.shift(shift)
+        self._identity_operator = op.name if op is not None else operator
+        self._identity_shift = sh.name if sh is not None else shift
+        self._identity_operator_id = op.id if op is not None else ""
+        self._identity_shift_id = sh.id if sh is not None else ""
+        if self.engine is not None:
+            self.engine.set_records_identity(
+                self._identity_operator, self._identity_shift,
+                operator_id=self._identity_operator_id,
+                shift_id=self._identity_shift_id)
 
     def _on_config_restored(self) -> None:
         self.stop_engine(wait=True)
@@ -1390,6 +1414,8 @@ class MainWindow(QMainWindow):
         self.engine.finishedCycle.connect(self._on_cycle_finished)
         self.engine.cycleDone.connect(self._on_cycle_summary)
         self.engine.cycleAborted.connect(self._on_cycle_summary)
+        self.engine.manualConfirmResult.connect(self._on_manual_confirm_result)
+        self._sync_records_identity()
         self.engine.set_display(**self.live_page.overlay_flags())
         self.engine.set_view(self.live_page.current_view())
         self.engine.loop = self.live_page.loop_box.isChecked()
@@ -1597,9 +1623,11 @@ class MainWindow(QMainWindow):
     def _on_alarm_event(self, entry: dict) -> None:
         self._on_alarm(str(entry.get("level") or "warning"),
                        str(entry.get("text") or ""),
-                       str(entry.get("kind") or "engine"))
+                       str(entry.get("kind") or "engine"),
+                       record_id=str(entry.get("record_id") or ""))
 
-    def _on_alarm(self, level: str, text: str, kind: str = "app") -> None:
+    def _on_alarm(self, level: str, text: str, kind: str = "app",
+                  record_id: str = "") -> None:
         if not self._alarm_enabled(kind):
             return
         alarm_cfg = self.app_cfg.get("alarm") or {}
@@ -1624,7 +1652,8 @@ class MainWindow(QMainWindow):
                         "ENGINE" if kind not in ("app", "ui") else "APP",
                         text, kind=kind, alarm=True,
                         station=(self.station.id if self.station else ""),
-                        recipe=(self.recipe.id if self.recipe else ""))
+                        recipe=(self.recipe.id if self.recipe else ""),
+                        record_id=record_id)
         if level in ("critical", "warning"):
             self._show_toast(text, level)
             if bool((self.app_cfg.get("alarm") or {}).get("sound", False)):
@@ -1751,24 +1780,55 @@ class MainWindow(QMainWindow):
         if not step.enabled or step.status in ("ok", "skip") or step.tolerated:
             self._log(f"人工确认忽略：{step.name} 已完成或不可用", level="WARN")
             return
-        rec_cfg = self.app_cfg.get("records") or {}
-        operator = str(rec_cfg.get("operator", "") or "")
-        shift = str(rec_cfg.get("shift", "") or "")
-        dialog = ManualConfirmDialog(step.name, operator, shift, parent or self)
+        ident = self.engine.cycle_identity()
+        if ident.get("active"):
+            operator = str(ident.get("operator") or "")
+            shift = str(ident.get("shift") or "")
+        else:
+            operator = self._identity_operator
+            shift = self._identity_shift
+        dialog = ManualConfirmDialog(
+            step.name, operator, shift, parent or self,
+            operators=[{"id": e.id, "name": e.name, "active": e.active}
+                       for e in self.roster.active_operators()],
+            shifts=[{"id": e.id, "name": e.name, "active": e.active}
+                    for e in self.roster.active_shifts()],
+            reasons=[{"code": e.code, "label": e.label, "active": e.active}
+                     for e in self.roster.active_reasons()])
         if dialog.exec() != QDialog.Accepted:
             return
-        operator, reason, shift = dialog.values()
+        sel = dialog.selection()
         if self.engine is None:
             self._log("检测已停止，人工确认未提交", level="WARN")
             return
-        if not self.engine.confirm_step(step_id, reason, operator, shift):
+        request_id = self.engine.confirm_step(
+            step_id, sel["reason"], sel["operator"], sel["shift"],
+            operator_id=sel["operator_id"], shift_id=sel["shift_id"],
+            reason_code=sel["reason_code"])
+        if not request_id:
             self._log("人工确认提交失败", level="WARN")
             return
-        suffix = f" · {operator}" + (f" · {shift}" if shift else "")
-        self._log(f"已提交人工确认：{step.name}{suffix} · {reason}；"
-                  "下一帧写入工步状态", source="ENGINE", kind="manual_confirm")
-        self._on_alarm("info", f"人工确认：{step.name}{suffix} · {reason}",
-                       "manual_confirm")
+        suffix = " · ".join(
+            x for x in (sel["operator"], sel["shift"], sel["reason"]) if x)
+        self._log(f"已提交人工确认：{step.name}" + (f" · {suffix}" if suffix else "")
+                  + "；等待下一帧确认结果",
+                  source="ENGINE", kind="manual_confirm",
+                  record_id=str(ident.get("record_id") or ""))
+
+    def _on_manual_confirm_result(self, result: dict) -> None:
+        """引擎在下一帧真正写入工步后回执；提交时不再假报成功。"""
+        ok = bool((result or {}).get("ok"))
+        name = str((result or {}).get("step_name") or
+                   (result or {}).get("step_id") or "工步")
+        message = str((result or {}).get("message") or "")
+        record_id = str((result or {}).get("record_id") or "")
+        if ok:
+            text = f"人工确认已生效：{name}" + (f" · {message}" if message else "")
+            self._on_alarm("info", text, "manual_confirm", record_id=record_id)
+        else:
+            text = f"人工确认未生效：{name}" + (f" · {message}" if message else "")
+            self._on_alarm("warning", text, "manual_confirm",
+                           record_id=record_id)
 
     # ================================================================ 刷新
     def _set_stream_state(self, state: str, age: float = 0.0) -> None:
@@ -1890,12 +1950,13 @@ class MainWindow(QMainWindow):
         self.sb_msg.setText(str(text))
 
     def _log(self, text: str, level: str = "INFO", source: str = "APP",
-             kind: str = "", alarm: bool = False) -> None:
+             kind: str = "", alarm: bool = False, record_id: str = "") -> None:
         self._set_status_message(text, level)
         try:
             self.events.log(level, source, text, kind=kind, alarm=bool(alarm),
                             station=(self.station.id if self.station else ""),
-                            recipe=(self.recipe.id if self.recipe else ""))
+                            recipe=(self.recipe.id if self.recipe else ""),
+                            record_id=record_id)
         except Exception:
             pass
 
@@ -1950,6 +2011,13 @@ class MainWindow(QMainWindow):
             new_cfg = self.store.load_app()
             if new_cfg != self.app_cfg:
                 self._apply_app_settings(new_cfg)
+            if any(Path(p).name == "roster.json" for p in changed):
+                self.roster = self.store.load_roster()
+                self._sync_records_identity()
+                if self.settings_page is not None:
+                    self.settings_page.reload_roster_external()
+                self._log("人员/班次/原因主数据已热重载",
+                          source="CONFIG", kind="roster_reload")
         except Exception:
             pass
         if self.recipe_page is not None:

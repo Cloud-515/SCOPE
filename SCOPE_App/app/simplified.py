@@ -109,6 +109,8 @@ class SimpleStepRow(QFrame):
             bits = ["人工确认"]
             if view.manual_by:
                 bits.append(str(view.manual_by))
+            if view.manual_shift:
+                bits.append(str(view.manual_shift))
             if view.manual_reason:
                 bits.append(str(view.manual_reason))
             detail = " · ".join(bits)

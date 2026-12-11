@@ -271,7 +271,7 @@ class RecordsPage(PageBase):
         for key, label in RESULT_OPTIONS:
             self.cb_result.addItem(label, key)
         self.ed_query = QLineEdit()
-        self.ed_query.setPlaceholderText("记录 id / 源 / 操作员")
+        self.ed_query.setPlaceholderText("记录 id / 源 / 操作员 / 确认人 / 原因")
         self.ed_query.setFixedHeight(28)
         self.ed_query.setMinimumWidth(160)
         btn_refresh = QPushButton("查询")
@@ -344,8 +344,10 @@ class RecordsPage(PageBase):
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
             ["时间", "工位", "配方", "节拍", "结果", "工步", "人工",
-             "录像", "操作员/班次"])
+             "录像", "当班操作员/班次"])
         self.table.horizontalHeaderItem(6).setToolTip("人工确认工步次数；详情见右侧")
+        self.table.horizontalHeaderItem(8).setToolTip(
+            "开件时锁定的当班身份；具体工步由谁确认见右侧工步表")
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1841,8 +1843,19 @@ class RecordsPage(PageBase):
         ws = wb.active
         ws.title = "记录"
         headers = ["记录 ID", "时间", "工位", "配方", "节拍(s)", "结果",
-                   "工步", "录像", "操作员", "班次", "人工确认"]
+                   "工步", "录像", "操作员", "操作员工号", "班次", "班次代码",
+                   "人工确认", "确认人", "确认原因"]
         ws.append(headers)
+        manual_ws = wb.create_sheet("人工确认明细")
+        manual_ws.append(["记录 ID", "时间", "工位", "配方", "工步",
+                          "确认人", "工号", "班次", "班次代码",
+                          "原因", "原因代码", "相对时间(s)"])
+
+        def _joined(value) -> str:
+            if isinstance(value, (list, tuple)):
+                return "、".join(str(x) for x in value if x)
+            return str(value or "")
+
         for row in rows:
             ws.append([
                 row.get("id", ""),
@@ -1854,9 +1867,31 @@ class RecordsPage(PageBase):
                 f"{row.get('required_done', 0)}/{row.get('required_total', 0)}",
                 row.get("video_file", ""),
                 row.get("operator", ""),
+                row.get("operator_id", ""),
                 row.get("shift", ""),
+                row.get("shift_id", ""),
                 int(row.get("manual_count") or 0),
+                _joined(row.get("manual_by")),
+                _joined(row.get("manual_reasons")),
             ])
+            if int(row.get("manual_count") or 0) <= 0:
+                continue
+            data = self.records.get(str(row.get("id") or "")) or {}
+            for step in data.get("manual_steps") or []:
+                manual_ws.append([
+                    row.get("id", ""),
+                    str(row.get("created_at") or "").replace("T", " ")[:19],
+                    f"{row.get('station_id', '')} {row.get('station_name', '')}".strip(),
+                    f"{row.get('recipe_id', '')} v{row.get('recipe_version', '')}".strip(),
+                    step.get("name") or step.get("id", ""),
+                    step.get("by", ""),
+                    step.get("by_id", ""),
+                    step.get("shift", ""),
+                    step.get("shift_id", ""),
+                    step.get("reason", ""),
+                    step.get("reason_code", ""),
+                    step.get("at_s", ""),
+                ])
         wb.save(path)
         return {"ok": True, "count": len(rows), "path": path}
 
