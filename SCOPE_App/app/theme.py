@@ -441,18 +441,44 @@ QWidget#SettingsPage QTabBar::tab:selected {{
     background: {PANEL}; color: {ACCENT};
     border-color: {LINE}; font-weight: 600;
 }}
-QWidget#SettingsPage QFrame#SettingsCard {{
-    background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px;
+QWidget#SettingsPage QWidget#SettingsPanel {{
+    background: {PANEL}; border: 1px solid {LINE}; border-radius: 10px;
 }}
-QWidget#SettingsPage QFrame#SettingsCard QLabel {{ background: transparent; }}
-QWidget#SettingsPage QLabel#SettingsCardTitle {{
+QWidget#SettingsPage QFrame#SettingsSection {{
+    background: transparent; border: none;
+    border-bottom: 1px solid {LINE};
+}}
+QWidget#SettingsPage QFrame#SettingsSection QLabel {{ background: transparent; }}
+QWidget#SettingsPage QLabel#SettingsSectionTitle {{
     color: {TEXT}; font-size: 14px; font-weight: 600;
 }}
+QWidget#SettingsPage QListWidget#SettingsNav {{
+    background: {PANEL2}; border: 1px solid {LINE}; border-radius: 10px;
+    padding: 8px; outline: none;
+}}
+QWidget#SettingsPage QListWidget#SettingsNav::item {{
+    color: {DIM}; padding: 9px 12px; border-radius: 6px;
+    border-left: 3px solid transparent;
+}}
+QWidget#SettingsPage QListWidget#SettingsNav::item:hover {{
+    background: {HOVER}; color: {TEXT};
+}}
+QWidget#SettingsPage QListWidget#SettingsNav::item:selected {{
+    background: {SELECTED}; color: {ACCENT};
+    border-left-color: {ACCENT}; font-weight: 600;
+}}
+QWidget#SettingsPage QWidget#SettingsFooter {{ background: transparent; }}
+QWidget#SettingsPage QLabel#SettingsDirty {{ color: {WARN}; font-size: 11px; }}
+QWidget#SettingsPage QToolButton#SettingsAdvanced {{
+    background: transparent; border: none; color: {ACCENT};
+    padding: 0; margin-top: 2px;
+}}
+QWidget#SettingsPage QToolButton#SettingsAdvanced:hover {{ color: {TEXT}; }}
 QWidget#SettingsPage QLabel#SettingsCardHint {{
     color: {DIM}; font-size: 11px;
 }}
 QWidget#SettingsPage QLabel#SettingsFieldLabel {{
-    color: {TEXT}; font-size: 13px; font-weight: 600;
+    color: #475569; font-size: 12px; font-weight: 600;
 }}
 QWidget#SettingsPage QLabel#SettingsFieldHint {{
     color: {DIM}; font-size: 11px;
