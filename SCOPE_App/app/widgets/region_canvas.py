@@ -16,7 +16,7 @@ from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QPainter, QPen,
+from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPen,
                            QPolygonF)
 from PySide6.QtWidgets import QWidget
 
@@ -421,7 +421,7 @@ class RegionCanvas(QWidget):
                 p.drawRect(QRectF(a, b).normalized())
             self._paint_legend(p)
             p.setPen(QColor(theme.DIM))
-            p.setFont(QFont("Microsoft YaHei UI", 8))
+            p.setFont(theme.ui_font(11))
             p.drawText(10, self.height() - 10,
                        "拖体移动  拖柄缩放  空白新建  点黄虚线=选作业区  "
                        "Ctrl/Alt+拖=作业区/排除区  滚轮缩放  中键平移")
@@ -457,7 +457,7 @@ class RegionCanvas(QWidget):
             return
         items = [("作业区", theme.WARN), ("工件顶面", theme.DONE),
                  ("区域组", theme.ACCENT), ("选中", "#00FFFF")]
-        p.setFont(QFont("Microsoft YaHei UI", 8))
+        p.setFont(theme.ui_font(11))
         fm = p.fontMetrics()
         pad, sw, gap, height = 8.0, 8.0, 5.0, 22.0
         widths = [fm.horizontalAdvance(label) + sw + gap for label, _ in items]
@@ -540,10 +540,10 @@ class RegionCanvas(QWidget):
         x0, y0, x1, y1 = bbox(view)
         sp = self._to_screen((x0, y0)) + QPointF(10, -10)
         p.setPen(color)
-        p.setFont(QFont("Consolas", 10, QFont.Bold))
+        p.setFont(theme.mono_font(11, 600))
         p.drawText(sp, f"{x1 - x0:.0f} x {y1 - y0:.0f}")
         p.setPen(QColor(theme.DIM))
-        p.setFont(QFont("Microsoft YaHei UI", 8))
+        p.setFont(theme.ui_font(11))
         p.drawText(self._to_screen((x0, y1)) + QPointF(4, 14), name)
 
     # ------------------------------------------------------------ 鼠标

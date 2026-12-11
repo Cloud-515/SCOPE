@@ -147,7 +147,8 @@ class LivePage(QWidget):
 
         title = QLabel("尚未选择视频源")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("font-size:17px;font-weight:600;background:transparent;")
+        title.setProperty("role", "h2")
+        title.setStyleSheet("background:transparent;")
         inner.addWidget(title)
 
         hint = QLabel("导入一段工件视频，或接入摄像头；\n"
@@ -172,8 +173,8 @@ class LivePage(QWidget):
         inner.addSpacing(4)
         self.empty_source_label = QLabel("工位当前配置的视频源：—")
         self.empty_source_label.setAlignment(Qt.AlignCenter)
-        self.empty_source_label.setStyleSheet(
-            f"color:{theme.DIM};font-size:11px;background:transparent;")
+        self.empty_source_label.setProperty("role", "caption")
+        self.empty_source_label.setStyleSheet("background:transparent;")
         inner.addWidget(self.empty_source_label)
         btn_station = QPushButton("直接用工位配置的视频源")
         btn_station.setProperty("role", "tool")

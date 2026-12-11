@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 
 from PySide6.QtCore import QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .. import theme
@@ -141,8 +141,8 @@ class SignalTimeline(QWidget):
         def px(t: float) -> float:
             return area.left() + (t - t_start) / span * area.width()
 
-        label_font = QFont("Microsoft YaHei UI", 9)
-        value_font = QFont("Consolas", 8)
+        label_font = theme.ui_font(11)
+        value_font = theme.mono_font(11)
         for i, lane in enumerate(self._lanes):
             top = area.top() + i * lane_h
             bottom = top + lane_h - 6

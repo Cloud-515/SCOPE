@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtGui import QFont
+
 # 语义色（浅色底版本）
 PENDING = "#DC2626"      # 未完成 / NG
 ACTIVE = "#B45309"       # 进行中
@@ -39,6 +41,24 @@ STATUS_COLORS = {"ok": DONE, "ing": ACTIVE, "wait": IDLE, "ng": PENDING,
 MONO = "Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace"
 UI_FONT = "Microsoft YaHei UI, Microsoft YaHei, Segoe UI, sans-serif"
 
+# 字体层级（px）；QSS 与画布绘制共用同一套尺寸
+TYPE = {
+    "display": 32,
+    "h1": 22,
+    "h2": 20,
+    "h3": 14,
+    "body": 13,
+    "bodySm": 12,
+    "bodyStrong": 13,
+    "caption": 11,
+    "kpi": 20,
+    "kpiLarge": 22,
+    "clock": 18,
+    "mono": 12,
+    "monoSm": 11,
+    "metricValue": 15,
+}
+
 _ASSET_DIR = Path(__file__).resolve().parent / "assets"
 _CHEVRON_DOWN = (_ASSET_DIR / "chevron_down.png").as_posix()
 _CHEVRON_UP = (_ASSET_DIR / "chevron_up.png").as_posix()
@@ -61,7 +81,7 @@ QMainWindow, QDialog {{ background: {BG}; }}
 #TopBar QLabel {{ background: transparent; }}
 #Logo {{ font-size: 15px; font-weight: 600; letter-spacing: 1px; }}
 #LogoAccent {{ color: {ACCENT}; font-size: 15px; font-weight: 600; }}
-#Clock {{ font-family: {MONO}; font-size: 17px; color: {TEXT}; }}
+#Clock {{ font-family: {MONO}; font-size: 18px; color: {TEXT}; }}
 #Clock[over="true"] {{ color: {WARN}; }}
 #StatusBar {{ background: {PANEL2}; border-top: 1px solid {LINE}; color: {DIM}; }}
 #StatusBar QLabel {{ color: {DIM}; }}
@@ -118,30 +138,60 @@ QFrame#FilterBar {{ background: {PANEL}; border: 1px solid {LINE}; border-radius
 QFrame#SummaryCard {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 8px; }}
 QFrame#SummaryCard QLabel {{ background: transparent; }}
 QFrame#SummaryAccent {{ border: none; }}
-QLabel#CardTitle {{ color: {TEXT}; font-size: 12px; font-weight: 600; padding: 7px 10px; }}
+QLabel#CardTitle {{ color: {TEXT}; font-size: 14px; font-weight: 600; padding: 7px 10px; }}
 QLabel#CardHint {{ color: {DIM}; font-size: 11px; padding: 0 10px 6px 10px; }}
 QFrame#CardHead {{ border-bottom: 1px solid {LINE}; }}
 QFrame#HLine {{ background: {LINE}; max-height: 1px; border: none; }}
+QFrame#MetricSep {{ background: {LINE}; border: none; }}
 
-/* ---------- 数值 / 文本 ---------- */
-QLabel[role="kpi"] {{ font-family: {MONO}; font-size: 18px; color: {TEXT}; }}
-QLabel[role="kpiLabel"] {{ color: {DIM}; font-size: 11px; }}
-QLabel[role="pageTitle"] {{ font-size: 18px; font-weight: 600; color: {TEXT}; }}
-QLabel[role="pageSub"] {{ font-size: 10px; color: {DIM}; }}
-QLabel[role="kpiValue"] {{
-    font-family: {MONO}; font-size: 18px; font-weight: 600; color: {TEXT};
+/* ---------- 字体层级：UI 文本 vs 机器数据 ---------- */
+QLabel[role="display"] {{
+    font-family: {MONO}; font-size: 32px; font-weight: 600; color: {TEXT};
 }}
-QLabel[role="kpiLabel"] {{ font-size: 10px; color: {DIM}; }}
-QLabel[role="summaryId"] {{ font-family: {MONO}; font-size: 11px; color: {DIM}; }}
+QLabel[role="h1"] {{ font-size: 22px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="h2"] {{ font-size: 20px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="h3"] {{ font-size: 14px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="body"] {{ font-size: 13px; color: {TEXT}; }}
+QLabel[role="bodySm"] {{ font-size: 12px; color: {TEXT}; }}
+QLabel[role="bodyStrong"] {{ font-size: 13px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="caption"] {{ font-size: 11px; color: {DIM}; }}
+QLabel[role="kpi"] {{
+    font-family: {MONO}; font-size: 20px; font-weight: 600; color: {TEXT};
+}}
+QLabel[role="kpiLarge"] {{
+    font-family: {MONO}; font-size: 22px; font-weight: 600; color: {TEXT};
+}}
+QLabel[role="clock"] {{
+    font-family: {MONO}; font-size: 18px; color: {TEXT};
+}}
+QLabel[role="mono"] {{ font-family: {MONO}; font-size: 12px; color: {TEXT}; }}
+QLabel[role="monoSm"] {{ font-family: {MONO}; font-size: 11px; color: {TEXT}; }}
+QLabel[role="metricLabel"] {{ font-size: 11px; color: {DIM}; }}
+QLabel[role="metricValue"] {{
+    font-family: {MONO}; font-size: 15px; font-weight: 600; color: {TEXT};
+}}
+QLabel[role="metricUnit"] {{ font-size: 11px; color: {DIM}; }}
+
+/* 兼容旧角色名，逐步迁移到上面的语义角色 */
+QLabel[role="pageTitle"] {{ font-size: 20px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="pageSub"] {{ font-size: 11px; color: {DIM}; }}
+QLabel[role="kpiValue"] {{
+    font-family: {MONO}; font-size: 20px; font-weight: 600; color: {TEXT};
+}}
+QLabel[role="kpiLabel"] {{ font-size: 11px; color: {DIM}; }}
+QLabel[role="summaryId"] {{
+    font-family: {MONO}; font-size: 11px; color: {DIM};
+}}
 QLabel[role="summaryKpi"] {{
     font-family: {MONO}; font-size: 22px; font-weight: 600; color: {TEXT};
 }}
-QLabel[role="metaLabel"] {{ font-size: 10px; color: {DIM}; }}
-QLabel[role="metaValue"] {{ font-size: 11px; color: {TEXT}; }}
-QLabel[role="emptyTitle"] {{ font-size: 15px; font-weight: 600; color: {TEXT}; }}
+QLabel[role="metaLabel"] {{ font-size: 11px; color: {DIM}; }}
+QLabel[role="metaValue"] {{ font-size: 12px; color: {TEXT}; }}
+QLabel[role="emptyTitle"] {{ font-size: 14px; font-weight: 600; color: {TEXT}; }}
 QLabel[role="dim"] {{ color: {DIM}; font-size: 11px; }}
-QLabel[role="mono"] {{ font-family: {MONO}; color: {TEXT}; }}
-QLabel[role="value"] {{ font-family: {MONO}; color: {TEXT}; font-size: 12px; }}
+QLabel[role="value"] {{
+    font-family: {MONO}; color: {TEXT}; font-size: 12px;
+}}
 
 /* ---------- 按钮 ---------- */
 QPushButton {{
@@ -365,10 +415,10 @@ QWidget#SettingsPage QLabel {{ background: transparent; }}
 QWidget#SettingsPage QWidget#SettingsRow,
 QWidget#SettingsPage QWidget#SettingsField {{ background: transparent; }}
 QWidget#SettingsPage QLabel#SettingsPageTitle {{
-    color: {TEXT}; font-size: 18px; font-weight: 600;
+    color: {TEXT}; font-size: 20px; font-weight: 600;
 }}
 QWidget#SettingsPage QLabel#SettingsTabDesc {{
-    color: {DIM}; font-size: 12px; padding: 2px 2px 0 2px;
+    color: {DIM}; font-size: 11px; padding: 2px 2px 0 2px;
 }}
 QWidget#SettingsPage QTabWidget#SettingsTabs::pane {{
     border: none; background: transparent;
@@ -397,7 +447,7 @@ QWidget#SettingsPage QLabel#SettingsCardHint {{
     color: {DIM}; font-size: 11px;
 }}
 QWidget#SettingsPage QLabel#SettingsFieldLabel {{
-    color: {TEXT}; font-size: 12px; font-weight: 600;
+    color: {TEXT}; font-size: 13px; font-weight: 600;
 }}
 QWidget#SettingsPage QLabel#SettingsFieldHint {{
     color: {DIM}; font-size: 11px;
@@ -457,3 +507,21 @@ def badge_qss(role: str) -> str:
     return (f"color:{col}; border:1px solid rgba({r},{g},{b},102);"
             f"background:rgba({r},{g},{b},26);"
             f"border-radius:4px; padding:1px 6px; font-family:{MONO}; font-size:11px;")
+
+
+def ui_font(px: int | None = None, weight: int = 400) -> QFont:
+    """画布/图表用 UI 字体；与 QSS 的 px 尺寸保持同一口径。"""
+    font = QFont()
+    font.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"])
+    font.setPixelSize(int(px or TYPE["body"]))
+    font.setWeight(QFont.Weight(int(weight)))
+    return font
+
+
+def mono_font(px: int | None = None, weight: int = 400) -> QFont:
+    """画布/图表用等宽字体；只用于 ASCII 数字/ID/代码。"""
+    font = QFont()
+    font.setFamilies(["Cascadia Mono", "Consolas", "Courier New"])
+    font.setPixelSize(int(px or TYPE["mono"]))
+    font.setWeight(QFont.Weight(int(weight)))
+    return font

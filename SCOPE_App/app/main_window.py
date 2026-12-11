@@ -561,7 +561,7 @@ class MainWindow(QMainWindow):
             self.lbl_alarm_badge.setText("9+" if unread > 9 else str(unread))
             self.lbl_alarm_badge.setStyleSheet(
                 f"background:{theme.WARN};color:#10151f;border-radius:8px;"
-                "font-size:9px;font-weight:600;")
+                "font-size:10px;font-weight:600;")
             self.lbl_alarm_badge.show()
             self.lbl_alarm_badge.raise_()
             self._position_alarm_badge()
@@ -1556,7 +1556,9 @@ class MainWindow(QMainWindow):
             self.sb_rec.setText("REC —")
         except Exception:
             pass
-        self.clock.setStyleSheet(f"font-family:{theme.MONO};font-size:17px;color:{theme.TEXT};")
+        self.clock.setStyleSheet(
+            f"font-family:{theme.MONO};font-size:{theme.TYPE['clock']}px;"
+            f"color:{theme.TEXT};")
 
     def _toggle_pause(self) -> None:
         if self.engine is None:
@@ -1917,7 +1919,7 @@ class MainWindow(QMainWindow):
             self._clock_over = over
             self.clock.setProperty("over", over)
             self.clock.setStyleSheet(
-                f"font-family:{theme.MONO};font-size:17px;"
+                f"font-family:{theme.MONO};font-size:{theme.TYPE['clock']}px;"
                 f"color:{theme.WARN if over else theme.TEXT};")
         self.sb_fps.setText(f"FPS {snap.fps:4.1f}")
         self.sb_frames.setText(f"帧 {snap.frame_no}  画面 {snap.t:.1f}s")

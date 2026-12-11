@@ -24,6 +24,7 @@ from scope.config.schema import (calibration_from_dict, read_json,
 from .. import theme
 from ..services.events import EventBus
 from ..services.records import RecordStore
+from ..widgets.common import MetricStrip
 from .base import PageBase
 
 VIEW_OPTIONS = [("raw", "原帧+叠加"), ("stable", "矫正视图"), ("both", "双视图")]
@@ -746,16 +747,14 @@ class SettingsPage(PageBase):
         self.sp_min_free_gb.setSingleStep(0.5)
         self.sp_min_free_gb.setDecimals(1)
         self.sp_min_free_gb.setSuffix(" GB")
-        self.lb_storage_stats = QLabel("—")
-        self.lb_storage_stats.setWordWrap(True)
-        self.lb_storage_stats.setProperty("role", "mono")
+        self.storage_metrics = MetricStrip(5)
         self.lb_estimate = QLabel("—")
         self.lb_estimate.setWordWrap(True)
-        self.lb_estimate.setProperty("role", "dim")
+        self.lb_estimate.setProperty("role", "caption")
         capacity.add(_fields_grid([
             ("录像最小空闲", self.sp_min_free_gb, "低于此值跳过录像并报警"),
         ], 1))
-        capacity.add(_field_widget("当前占用", self.lb_storage_stats))
+        capacity.add(_field_widget("当前占用", self.storage_metrics))
         capacity.add(_field_widget("容量估算", self.lb_estimate))
         row_clean = QWidget()
         row_clean.setObjectName("SettingsRow")
@@ -1248,15 +1247,17 @@ class SettingsPage(PageBase):
                 calibration_from_dict(data)
 
     def _update_storage_labels(self, *_args) -> None:
-        if not hasattr(self, "lb_storage_stats"):
+        if not hasattr(self, "storage_metrics"):
             return
         try:
             stats = self.records.storage_stats()
-            self.lb_storage_stats.setText(
-                f"记录 {stats['records']} · 录像 {stats['videos']} · "
-                f"缩略图 {stats.get('thumbs', 0)} · "
-                f"占用 {stats['used_gb']:.2f} GB · "
-                f"磁盘剩余 {stats['free_gb']:.1f} GB")
+            self.storage_metrics.set_metrics([
+                ("记录", stats["records"], "条"),
+                ("录像", stats["videos"], "个"),
+                ("缩略图", stats.get("thumbs", 0), "张"),
+                ("占用", f"{stats['used_gb']:.2f}", "GB"),
+                ("磁盘剩余", f"{stats['free_gb']:.1f}", "GB"),
+            ])
             est = self.records.estimate_clip({
                 "scale": self.sp_clip_scale.value(),
                 "fps": self.sp_clip_fps.value(),

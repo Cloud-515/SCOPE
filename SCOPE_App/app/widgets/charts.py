@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .. import theme
@@ -119,7 +119,7 @@ class LineChart(QWidget):
             x = plot.left() + plot.width() * i / 3.0
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
         painter.setPen(QColor(theme.DIM))
-        font = QFont("Consolas", 8)
+        font = theme.mono_font(11)
         painter.setFont(font)
         for i in range(5):
             value = ymax - (ymax - ymin) * i / 4.0
@@ -191,7 +191,7 @@ class LineChart(QWidget):
 
         # 图例
         x = plot.left()
-        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        painter.setFont(theme.ui_font(11))
         for name, color in legend[:8]:
             painter.setPen(QPen(QColor(color), 3))
             painter.drawLine(QPointF(x, rect.top() + 10), QPointF(x + 14, rect.top() + 10))
@@ -271,7 +271,7 @@ class StepGantt(QWidget):
         left, right = 132, self.width() - 58
         top = 8
         row_h = 24
-        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        painter.setFont(theme.ui_font(11))
         for i, step in enumerate(self._steps):
             y = top + i * row_h
             name = str(step.get("name") or step.get("id") or "")
@@ -347,7 +347,7 @@ class HBarChart(QWidget):
             return
         left, right = 120, self.width() - 62
         row_h = 22
-        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        painter.setFont(theme.ui_font(11))
         for i, (label, value, color) in enumerate(self._items):
             y = 6 + i * row_h
             painter.setPen(QColor(theme.DIM))

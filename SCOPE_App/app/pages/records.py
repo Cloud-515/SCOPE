@@ -558,7 +558,8 @@ class RecordsPage(PageBase):
 
         self.detail_note = QLabel("")
         self.detail_note.setWordWrap(True)
-        self.detail_note.setStyleSheet(f"color:{theme.WARN};font-size:11px;")
+        self.detail_note.setProperty("role", "caption")
+        self.detail_note.setStyleSheet(f"color:{theme.WARN};")
         self.detail_note.hide()
         bv.addWidget(self.detail_note)
 
@@ -592,7 +593,7 @@ class RecordsPage(PageBase):
     def _make_section(self, key: str) -> QVBoxLayout:
         card = Card(SECTION_TITLES.get(key, key))
         if card.title_label is not None:
-            card.title_label.setStyleSheet("font-size:13px;font-weight:600;")
+            card.title_label.setProperty("role", "bodyStrong")
         chevron = QToolButton()
         chevron.setAutoRaise(True)
         chevron.setFixedSize(20, 20)
@@ -788,8 +789,8 @@ class RecordsPage(PageBase):
         self.snapshot_view = QPlainTextEdit()
         self.snapshot_view.setReadOnly(True)
         self.snapshot_view.setMaximumHeight(240)
-        self.snapshot_view.setStyleSheet(
-            f"font-family:{theme.MONO};font-size:11px;background:{theme.PANEL};")
+        self.snapshot_view.setFont(theme.mono_font(11))
+        self.snapshot_view.setStyleSheet(f"background:{theme.PANEL};")
         body.addWidget(self.snapshot_view)
 
         # 7) 原始数据（完整 JSON，不截断）
@@ -797,8 +798,8 @@ class RecordsPage(PageBase):
         self.raw_view = QPlainTextEdit()
         self.raw_view.setReadOnly(True)
         self.raw_view.setMaximumHeight(280)
-        self.raw_view.setStyleSheet(
-            f"font-family:{theme.MONO};font-size:11px;background:{theme.PANEL};")
+        self.raw_view.setFont(theme.mono_font(11))
+        self.raw_view.setStyleSheet(f"background:{theme.PANEL};")
         body.addWidget(self.raw_view)
 
         defaults = {"gantt": "总耗时 —", "steps": "0 步",
@@ -1154,7 +1155,8 @@ class RecordsPage(PageBase):
         self.detail_badge.setText(result or "—")
         self.detail_badge.setStyleSheet(
             theme.badge_qss(role)
-            + "font-size:14px;padding:3px 14px;border-radius:6px;")
+            + f"font-size:{theme.TYPE['h3']}px;padding:3px 14px;"
+              "border-radius:6px;")
         self.summary_accent.setStyleSheet(
             f"background:{theme.STATUS_COLORS.get(role, theme.IDLE)};")
 

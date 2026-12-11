@@ -119,6 +119,58 @@ class StatRow(QWidget):
             self.value.setStyleSheet(f"color:{color};" if color else "")
 
 
+class MetricStrip(QWidget):
+    """一行指标块：中文标签在上，数值用 mono，单位用 caption。
+
+    用于“记录 62 · 录像 60 · 占用 0.33 GB”这类中英混排数据，
+    避免整句套等宽字体导致中文字形回退。
+    """
+
+    def __init__(self, count: int = 5, parent=None) -> None:
+        super().__init__(parent)
+        self._items: list[tuple[QLabel, QLabel, QLabel]] = []
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(18)
+        for index in range(max(1, count)):
+            if index:
+                line = QFrame()
+                line.setObjectName("MetricSep")
+                line.setFixedWidth(1)
+                line.setMinimumHeight(34)
+                box.addWidget(line)
+            cell = QWidget()
+            cell.setObjectName("SettingsRow")
+            v = QVBoxLayout(cell)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(3)
+            label = QLabel("")
+            label.setProperty("role", "metricLabel")
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(3)
+            value = QLabel("—")
+            value.setProperty("role", "metricValue")
+            unit = QLabel("")
+            unit.setProperty("role", "metricUnit")
+            row.addWidget(value, 0, Qt.AlignBottom)
+            row.addWidget(unit, 0, Qt.AlignBottom)
+            row.addStretch(1)
+            v.addWidget(label)
+            v.addLayout(row)
+            box.addWidget(cell, 1)
+            self._items.append((label, value, unit))
+
+    def set_metrics(self, metrics) -> None:
+        for index, (label, value, unit) in enumerate(metrics):
+            if index >= len(self._items):
+                break
+            lbl, val, uni = self._items[index]
+            lbl.setText(str(label))
+            val.setText(str(value))
+            uni.setText(str(unit))
+
+
 class BarRow(QWidget):
     """一行“标签 + 进度条 + 数值”（用于各环节耗时占比）。"""
 
