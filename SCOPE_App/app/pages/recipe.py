@@ -220,8 +220,8 @@ class RecipePage(QWidget):
 
         step = Card("工步配置")
         self.lbl_step_title = QLabel("未选择工步")
-        self.lbl_step_title.setStyleSheet(
-            f"font-size:14px;font-weight:600;color:{theme.TEXT};background:transparent;")
+        self.lbl_step_title.setProperty("role", "h3")
+        self.lbl_step_title.setStyleSheet("background:transparent;")
         step.body.addWidget(self.lbl_step_title)
         sf = QFormLayout()
         sf.setContentsMargins(0, 0, 0, 0)
@@ -384,8 +384,8 @@ class RecipePage(QWidget):
         self.validation = QPlainTextEdit()
         self.validation.setReadOnly(True)
         self.validation.setMaximumHeight(96)
-        self.validation.setStyleSheet(
-            f"font-family:{theme.MONO};font-size:11px;background:{theme.PANEL};")
+        self.validation.setFont(theme.mono_font(11))
+        self.validation.setStyleSheet(f"background:{theme.PANEL};")
         box.body.addWidget(self.validation)
         return box
 
@@ -573,7 +573,8 @@ class RecipePage(QWidget):
         else:
             text, color = "生效 · 未投产", theme.WARN
         label.setText(text)
-        label.setStyleSheet(f"color:{color};font-size:11px;")
+        label.setProperty("role", "caption")
+        label.setStyleSheet(f"color:{color};")
 
     def _refresh_all(self, select_id: str = "") -> None:
         if self.recipe is None:

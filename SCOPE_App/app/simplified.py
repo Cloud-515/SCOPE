@@ -44,17 +44,17 @@ class SimpleStepRow(QFrame):
         self.no = QLabel("")
         self.no.setFixedWidth(24)
         self.no.setStyleSheet(
-            f"color:{theme.TEXT};font-family:{theme.MONO};font-size:16px;"
+            f"color:{theme.TEXT};font-family:{theme.MONO};font-size:{theme.TYPE['touchTitle']}px;"
             "font-weight:600;")
         self.badge = QLabel("")
         self.badge.setAlignment(Qt.AlignCenter)
         self.badge.setMinimumWidth(52)
         self.name = ElidedLabel(view.name)
         self.name.setStyleSheet(
-            f"color:{theme.TEXT};font-size:16px;background:transparent;")
+            f"color:{theme.TEXT};font-size:{theme.TYPE['touchTitle']}px;background:transparent;")
         self.pct = QLabel("")
         self.pct.setStyleSheet(
-            f"color:{theme.DIM};font-family:{theme.MONO};font-size:14px;"
+            f"color:{theme.DIM};font-family:{theme.MONO};font-size:{theme.TYPE['touchBody']}px;"
             "background:transparent;")
         self.pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.pct.setFixedWidth(54)
@@ -71,7 +71,7 @@ class SimpleStepRow(QFrame):
         self.detail = QLabel("")
         self.detail.setWordWrap(True)
         self.detail.setStyleSheet(
-            f"color:{theme.DIM};font-size:13px;background:transparent;")
+            f"color:{theme.DIM};font-size:{theme.TYPE['touchHint']}px;background:transparent;")
         root.addWidget(self.detail)
 
     def set_selected(self, selected: bool) -> None:
@@ -94,7 +94,7 @@ class SimpleStepRow(QFrame):
             role = STATUS_ROLE.get(view.status, "wait")
             color = theme.STATUS_COLORS.get(view.status, theme.IDLE)
         self.badge.setText(text)
-        self.badge.setStyleSheet(theme.badge_qss(role) + "font-size:12px;")
+        self.badge.setStyleSheet(theme.badge_qss(role) + f"font-size:{theme.TYPE['touchBadge']}px;")
         pct = int(max(0.0, min(1.0, view.progress)) * 100)
         self.pct.setText("—" if not view.enabled else
                          ("NG" if view.tolerated else f"{pct}%"))
@@ -103,7 +103,7 @@ class SimpleStepRow(QFrame):
             f"QProgressBar::chunk{{background:{color};border-radius:3px;}}")
         self.name.setStyleSheet(
             f"color:{theme.TEXT if view.enabled else theme.DIM};"
-            "font-size:16px;background:transparent;")
+            f"font-size:{theme.TYPE['touchTitle']}px;background:transparent;")
         detail = str(view.detail or "")
         if getattr(view, "manual", False):
             bits = ["人工确认"]
@@ -160,28 +160,28 @@ class SimplifiedView(QWidget):
         #SimpleRoot {{ background:{theme.BG}; }}
         #SimpleTopBar {{ background:{theme.PANEL2}; border-bottom:1px solid {theme.LINE}; }}
         #SimpleTopBar QLabel {{ background:transparent; }}
-        #SimpleTitle {{ font-size:15px; color:{theme.TEXT}; }}
-        #SimpleClock {{ font-family:{theme.MONO}; font-size:32px; color:{theme.TEXT}; }}
+        #SimpleTitle {{ font-size:{theme.TYPE['touchTitle']}px; color:{theme.TEXT}; }}
+        #SimpleClock {{ font-family:{theme.MONO}; font-size:{theme.TYPE['display']}px; color:{theme.TEXT}; }}
         #SimpleMode {{ color:{theme.ACCENT}; background:#E8F0FF; border-radius:11px;
-                       padding:3px 10px; font-size:12px; }}
+                       padding:3px 10px; font-size:{theme.TYPE['touchBadge']}px; }}
         #SimpleCard {{ background:{theme.PANEL}; border:1px solid {theme.LINE};
                        border-radius:8px; }}
-        #SimpleCardTitle {{ font-size:16px; font-weight:600; color:{theme.TEXT}; }}
-        #SimpleHint {{ color:{theme.DIM}; font-size:13px; }}
+        #SimpleCardTitle {{ font-size:{theme.TYPE['touchTitle']}px; font-weight:600; color:{theme.TEXT}; }}
+        #SimpleHint {{ color:{theme.DIM}; font-size:{theme.TYPE['touchHint']}px; }}
         QPushButton#SimpleRun {{ background:{theme.ACCENT}; border:1px solid {theme.ACCENT};
-                                 color:#fff; font-size:14px; min-height:34px; }}
+                                 color:#fff; font-size:{theme.TYPE['touchBody']}px; min-height:34px; }}
         QPushButton#SimpleCtl {{ background:{theme.PANEL}; border:1px solid {theme.LINE2};
-                                 color:{theme.TEXT}; font-size:14px; min-height:34px; }}
+                                 color:{theme.TEXT}; font-size:{theme.TYPE['touchBody']}px; min-height:34px; }}
         QPushButton#SimpleManual {{ background:{theme.ACCENT}; border:1px solid {theme.ACCENT};
-                                    color:#fff; font-size:16px; min-height:46px; }}
+                                    color:#fff; font-size:{theme.TYPE['touchTitle']}px; min-height:46px; }}
         QPushButton#SimpleManual:disabled {{ background:{theme.DISABLED_BG};
                                              border-color:{theme.LINE}; color:{theme.DISABLED_FG}; }}
         QPushButton#SimpleExit {{ background:{theme.PANEL}; border:1px solid {theme.LINE2};
-                                  color:{theme.DIM}; font-size:13px; min-height:34px; }}
+                                  color:{theme.DIM}; font-size:{theme.TYPE['touchHint']}px; min-height:34px; }}
         QListWidget#SimpleAlarms {{ background:{theme.PANEL}; border:none;
-                                    font-size:14px; }}
+                                    font-size:{theme.TYPE['touchBody']}px; }}
         #SimpleBanner {{ background:#B91C1C; color:#fff; border-radius:6px;
-                         font-size:14px; padding:9px 11px; }}
+                         font-size:{theme.TYPE['touchBody']}px; padding:9px 11px; }}
         """
 
     def _build_ui(self) -> None:

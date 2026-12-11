@@ -45,7 +45,7 @@ def main(argv=None) -> int:
     root = project_root()                  # 会切到工作区根目录（config/视频就在这里）
 
     try:
-        from PySide6.QtGui import QFont, QIcon
+        from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QApplication
     except ImportError:
         sys.stderr.write(
@@ -69,7 +69,7 @@ def main(argv=None) -> int:
     if icon:
         app.setWindowIcon(QIcon(icon))
     app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei UI", 9))
+    app.setFont(theme.ui_font(theme.TYPE["body"]))
     app.setStyleSheet(theme.stylesheet())
 
     config_dir = Path(args.config_dir) if args.config_dir else (root / "config")

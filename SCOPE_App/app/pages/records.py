@@ -967,8 +967,11 @@ class RecordsPage(PageBase):
             video_mark,
             f"{row.get('operator', '')} {row.get('shift', '')}".strip() or "—",
         )
+        numeric_font = theme.mono_font(theme.TYPE["monoSm"])
         for col, text in enumerate(values):
             item = _SortItem(str(text))
+            if col in (0, 3, 5):
+                item.setFont(numeric_font)
             if col == 0:
                 item.setData(Qt.UserRole + 1, created)
             elif col == 3:
@@ -1306,8 +1309,11 @@ class RecordsPage(PageBase):
             if manual:
                 tooltip.append(f"人工确认 {manual_text}")
             tooltip_text = " · ".join(tooltip)
+            numeric_font = theme.mono_font(theme.TYPE["monoSm"])
             for col, text in enumerate(values):
                 item = QTableWidgetItem(str(text))
+                if col in (2, 3):
+                    item.setFont(numeric_font)
                 if col == 4:
                     item.setToolTip(
                         f"人工确认：{manual_text}" if manual else "无人工确认")
@@ -1790,7 +1796,8 @@ class RecordsPage(PageBase):
         self.detail_badge.setText("—")
         self.detail_badge.setStyleSheet(
             theme.badge_qss("wait")
-            + "font-size:14px;padding:3px 14px;border-radius:6px;")
+            + f"font-size:{theme.TYPE['h3']}px;padding:3px 14px;"
+              "border-radius:6px;")
         self.summary_accent.setStyleSheet(f"background:{theme.IDLE};")
         self.detail_cycle.setText("—")
         self.detail_steps.setText("—")

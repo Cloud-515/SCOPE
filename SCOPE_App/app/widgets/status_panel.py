@@ -18,7 +18,7 @@ class KpiTile(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(1)
-        self.value = mono_label(value, size=17, color=color)
+        self.value = mono_label(value, size=theme.TYPE["clock"], color=color)
         self.label = QLabel(label)
         self.label.setProperty("role", "kpiLabel")
         v.addWidget(self.value)
@@ -34,7 +34,7 @@ class KpiTile(QWidget):
         if color != self._last_color:
             self._last_color = color
             self.value.setStyleSheet(
-                f"font-family:{theme.MONO};font-size:17px;color:{color};"
+                f"font-family:{theme.MONO};font-size:{theme.TYPE['clock']}px;color:{color};"
                 "background:transparent;")
 
 
@@ -89,7 +89,7 @@ class StatusPanel(QWidget):
         self.views_list = QListWidget()
         self.views_list.setFrameShape(QListWidget.NoFrame)
         self.views_list.setStyleSheet(
-            f"QListWidget{{background:transparent;border:none;font-size:11px;}}")
+            f"QListWidget{{background:transparent;border:none;font-size:{theme.TYPE['caption']}px;}}")
         self.views_list.setMinimumHeight(40)
         self.views_card.body.addWidget(self.views_list)
         self.views_card.setVisible(False)
@@ -101,7 +101,7 @@ class StatusPanel(QWidget):
         self.alarm_list = QListWidget()
         self.alarm_list.setFrameShape(QListWidget.NoFrame)
         self.alarm_list.setStyleSheet(
-            f"QListWidget{{background:transparent;border:none;font-size:11px;}}")
+            f"QListWidget{{background:transparent;border:none;font-size:{theme.TYPE['caption']}px;}}")
         self.alarm_list.setMinimumHeight(90)
         self.alarm_card.body.addWidget(self.alarm_list)
         self._alarm_count = 0

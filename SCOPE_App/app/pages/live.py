@@ -324,7 +324,7 @@ class LivePage(QWidget):
                     lab.setText(f"{vs.name or vs.id} · {fps:.1f}FPS · "
                                 f"{int(getattr(vs, 'inliers', 0))}内点 · {state}")
                     lab.setStyleSheet(
-                        f"color:{color};background:transparent;font-size:11px;")
+                        f"color:{color};background:transparent;font-size:{theme.TYPE['caption']}px;")
         else:
             self.views_stack.setCurrentIndex(0)
             view = self.current_view()

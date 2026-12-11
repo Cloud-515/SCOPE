@@ -57,6 +57,11 @@ TYPE = {
     "mono": 12,
     "monoSm": 11,
     "metricValue": 15,
+    # 触屏精简模式：比桌面端整体大 1–2px
+    "touchTitle": 16,
+    "touchBody": 14,
+    "touchHint": 13,
+    "touchBadge": 12,
 }
 
 _ASSET_DIR = Path(__file__).resolve().parent / "assets"

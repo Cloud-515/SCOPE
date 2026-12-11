@@ -35,7 +35,8 @@ class StepRow(QFrame):
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(7)
         self.no = QLabel(str(index))
-        self.no.setStyleSheet(f"color:{theme.DIM};font-family:{theme.MONO};")
+        self.no.setProperty("role", "monoSm")
+        self.no.setStyleSheet(f"color:{theme.DIM};")
         self.no.setFixedWidth(14)
         # 停用步在检测开始前也要直接显示“停用”，不能等运行时快照才翻转
         status = view.status if view.enabled else "skip"
@@ -48,8 +49,8 @@ class StepRow(QFrame):
             f"background:transparent;color:{theme.TEXT if view.enabled else theme.DIM};")
         self.name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.value = QLabel("—")
-        self.value.setStyleSheet(f"font-family:{theme.MONO};color:{theme.DIM};"
-                                 "background:transparent;")
+        self.value.setProperty("role", "mono")
+        self.value.setStyleSheet(f"color:{theme.DIM};background:transparent;")
         top.addWidget(self.no)
         top.addWidget(self.badge)
         top.addWidget(self.name, 1)
@@ -65,7 +66,8 @@ class StepRow(QFrame):
         self._tags = tags
         self.detail = QLabel(tags)
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet(f"color:{theme.DIM};font-size:11px;background:transparent;")
+        self.detail.setProperty("role", "caption")
+        self.detail.setStyleSheet(f"color:{theme.DIM};background:transparent;")
         outer.addWidget(self.detail)
         self._last_badge: tuple | None = None
         self._last_bar_value: int | None = None
@@ -105,7 +107,6 @@ class StepRow(QFrame):
             self._last_value = value_key
             self.value.setText(value_text)
             self.value.setStyleSheet(
-                f"font-family:{theme.MONO};"
                 f"color:{theme.TEXT if view.enabled else theme.DIM};"
                 "background:transparent;")
         if self._last_enabled != view.enabled:
@@ -172,8 +173,8 @@ class StepPanel(QWidget):
         self.params_label = QLabel("选择一个工步查看它的参数")
         self.params_label.setWordWrap(True)
         self.params_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.params_label.setStyleSheet(
-            f"color:{theme.DIM};font-size:11px;background:transparent;")
+        self.params_label.setProperty("role", "caption")
+        self.params_label.setStyleSheet("background:transparent;")
         self.params_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         # 参数全量显示（edge_checkpoint/weld_mark 有十几个），必须能滚动
         host = QWidget()
@@ -222,8 +223,8 @@ class StepPanel(QWidget):
         if not recipe.steps:
             empty = QLabel("该配方没有工步；请到「配方」页添加工步")
             empty.setWordWrap(True)
-            empty.setStyleSheet(
-                f"color:{theme.DIM};font-size:11px;background:transparent;padding:8px;")
+            empty.setProperty("role", "caption")
+            empty.setStyleSheet("background:transparent;padding:8px;")
             self.list_layout.addWidget(empty)
         self.list_layout.addStretch(1)
         self.card.set_sub(f"{recipe.name} v{recipe.version} · r{recipe.revision} · "

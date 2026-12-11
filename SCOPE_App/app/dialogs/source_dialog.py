@@ -268,7 +268,8 @@ class SourceDialog(QDialog):
         # ---------------- 底部
         self.lb_warn = QLabel("")
         self.lb_warn.setWordWrap(True)
-        self.lb_warn.setStyleSheet(f"color:{theme.WARN};font-size:11px;")
+        self.lb_warn.setProperty("role", "caption")
+        self.lb_warn.setStyleSheet(f"color:{theme.WARN};")
         root.addWidget(self.lb_warn)
 
         self.ck_save = QCheckBox("存为该工位的默认视频源")

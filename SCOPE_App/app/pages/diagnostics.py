@@ -237,8 +237,8 @@ class DiagnosticsPage(PageBase):
         form.addRow("", self.btn_color_load)
         self.lb_bgr = QLabel("BGR —")
         self.lb_hsv = QLabel("HSV —")
-        self.lb_bgr.setStyleSheet(f"font-family:{theme.MONO};font-size:15px;")
-        self.lb_hsv.setStyleSheet(f"font-family:{theme.MONO};font-size:15px;")
+        self.lb_bgr.setProperty("role", "metricValue")
+        self.lb_hsv.setProperty("role", "metricValue")
         self.lb_xy = QLabel("坐标 —")
         self.lb_xy.setProperty("role", "dim")
         form.addRow("采样", self.lb_bgr)
@@ -477,8 +477,7 @@ class DiagnosticsPage(PageBase):
         form.addRow("", self.btn_rec_check)
         self.rec_info = QPlainTextEdit()
         self.rec_info.setReadOnly(True)
-        self.rec_info.setStyleSheet(
-            f"font-family:{theme.MONO};font-size:11px;")
+        self.rec_info.setFont(theme.mono_font(11))
         self.rec_info.setMinimumHeight(320)
         form.addRow("结果", self.rec_info)
         note = QLabel(

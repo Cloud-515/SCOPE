@@ -259,7 +259,7 @@ class MainWindow(QMainWindow):
         self.clock.setObjectName("Clock")
         self.lbl_studio_prod = QLabel("生产检测：未运行")
         self.lbl_studio_prod.setProperty("role", "dim")
-        self.lbl_studio_prod.setStyleSheet(f"color:{theme.DIM};font-size:11px;")
+        self.lbl_studio_prod.setStyleSheet(f"color:{theme.DIM};")
         self.btn_studio_stop_prod = QPushButton("停止生产")
         self.btn_studio_stop_prod.setProperty("role", "danger")
         self.btn_studio_stop_prod.setToolTip("停止正在运行的生产检测，再编辑标定框")
@@ -348,7 +348,8 @@ class MainWindow(QMainWindow):
         label.setProperty("fullText", text)
         label.setProperty("lampColor", theme.IDLE)
         label.setToolTip(text)
-        label.setStyleSheet(f"color:{theme.IDLE};font-size:11px;")
+        label.setProperty("role", "caption")
+        label.setStyleSheet(f"color:{theme.IDLE};")
         return label
 
     def _set_lamp(self, label: QLabel, text: str, color: str) -> None:
@@ -358,7 +359,7 @@ class MainWindow(QMainWindow):
         label.setText(display)
         if label.property("lampColor") != color:
             label.setProperty("lampColor", color)
-            label.setStyleSheet(f"color:{color};font-size:11px;")
+            label.setStyleSheet(f"color:{color};")
 
     # ================================================================ 导航
     def _build_nav(self) -> QWidget:
@@ -527,7 +528,7 @@ class MainWindow(QMainWindow):
         self._toast.setStyleSheet(
             f"background:{theme.PANEL2};border:1px solid {color};"
             f"border-left:4px solid {color};border-radius:6px;"
-            f"color:{theme.TEXT};padding:9px 12px;font-size:12px;")
+            f"color:{theme.TEXT};padding:9px 12px;font-size:{theme.TYPE['bodySm']}px;")
         self._toast.setText("\n".join(item[0] for item in self._toast_items))
         self._toast.adjustSize()
         self._toast.move(max(10, self.width() - self._toast.width() - 26), 62)
@@ -561,7 +562,7 @@ class MainWindow(QMainWindow):
             self.lbl_alarm_badge.setText("9+" if unread > 9 else str(unread))
             self.lbl_alarm_badge.setStyleSheet(
                 f"background:{theme.WARN};color:#10151f;border-radius:8px;"
-                "font-size:10px;font-weight:600;")
+                f"font-size:{theme.TYPE['caption']}px;font-weight:600;")
             self.lbl_alarm_badge.show()
             self.lbl_alarm_badge.raise_()
             self._position_alarm_badge()
@@ -697,8 +698,7 @@ class MainWindow(QMainWindow):
             text, color = "生产检测：运行中 · 改框前先停止", theme.WARN
         if text != self.lbl_studio_prod.text():
             self.lbl_studio_prod.setText(text)
-            self.lbl_studio_prod.setStyleSheet(
-                f"color:{color};font-size:11px;")
+            self.lbl_studio_prod.setStyleSheet(f"color:{color};")
         self.btn_studio_stop_prod.setVisible(
             self._studio_mode and self.engine is not None)
 
@@ -1818,19 +1818,21 @@ class MainWindow(QMainWindow):
                   record_id=str(ident.get("record_id") or ""))
 
     def _on_manual_confirm_result(self, result: dict) -> None:
-        """引擎在下一帧真正写入工步后回执；提交时不再假报成功。"""
-        ok = bool((result or {}).get("ok"))
+        """引擎在下一帧真正写入工步后回执；提交时不再假报成功。
+
+        成功不再另发报警：引擎写入工步时已经用同一段文字发过一条
+        ``alarmEvent``（报警中心）和一条 ``logLine``（日志页），这里再写
+        会让一次确认在报警中心出现两条、铃铛计数翻倍。失败时引擎只写
+        ``logLine``，所以由这里补一条 warning 报警。
+        """
+        if bool((result or {}).get("ok")):
+            return
         name = str((result or {}).get("step_name") or
                    (result or {}).get("step_id") or "工步")
         message = str((result or {}).get("message") or "")
         record_id = str((result or {}).get("record_id") or "")
-        if ok:
-            text = f"人工确认已生效：{name}" + (f" · {message}" if message else "")
-            self._on_alarm("info", text, "manual_confirm", record_id=record_id)
-        else:
-            text = f"人工确认未生效：{name}" + (f" · {message}" if message else "")
-            self._on_alarm("warning", text, "manual_confirm",
-                           record_id=record_id)
+        text = f"人工确认未生效：{name}" + (f" · {message}" if message else "")
+        self._on_alarm("warning", text, "manual_confirm", record_id=record_id)
 
     # ================================================================ 刷新
     def _set_stream_state(self, state: str, age: float = 0.0) -> None:

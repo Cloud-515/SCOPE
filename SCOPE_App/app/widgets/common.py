@@ -302,13 +302,16 @@ class StepConfirmButton(QPushButton):
         step = "#FFE08A" if enabled else theme.DISABLED_FG
         if self._seq:
             self._label.setText(
-                f'<span style="color:{pre};font-size:14px;">人工确认完成</span> '
-                f'<span style="color:{step};font-size:18px;font-weight:600;">'
+                f'<span style="color:{pre};'
+                f'font-size:{theme.TYPE["touchBody"]}px;">人工确认完成</span> '
+                f'<span style="color:{step};'
+                f'font-size:{theme.TYPE["clock"]}px;font-weight:600;">'
                 f'工步{self._seq}</span>')
             self.setAccessibleName(f"人工确认完成工步{self._seq}")
             self.setToolTip(f"人工确认完成工步{self._seq}")
         else:
             self._label.setText(
-                f'<span style="color:{pre};font-size:14px;">人工确认完成…</span>')
+                f'<span style="color:{pre};'
+                f'font-size:{theme.TYPE["touchBody"]}px;">人工确认完成…</span>')
             self.setAccessibleName("人工确认完成")
             self.setToolTip("先选择一个未完成工步")
