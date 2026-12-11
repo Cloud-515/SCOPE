@@ -50,6 +50,8 @@ def check(store, multi: bool) -> None:
     assert not seq.steps[sid].done
     results: list[dict] = []
     eng.manualConfirmResult.connect(results.append)
+    alarms: list[dict] = []
+    eng.alarmEvent.connect(alarms.append)
     request_id = eng.confirm_step(
         sid, "现场确认", "张三", "白班",
         operator_id="E001", shift_id="day", reason_code="occluded")
@@ -63,10 +65,15 @@ def check(store, multi: bool) -> None:
     assert st.manual_shift == "白班" and st.manual_shift_id == "day"
     assert st.manual_reason == "现场确认" and st.manual_reason_code == "occluded"
     assert results and results[-1]["ok"] and results[-1]["request_id"] == request_id
-    # 已完成工步再次确认：必须回执失败，而不是假成功
+    # 一次人工确认只能产生一条报警（主窗口回执不再补发），且文本用步骤名
+    confirm_alarms = [a for a in alarms if a.get("kind") == "manual_confirm"]
+    assert len(confirm_alarms) == 1, confirm_alarms
+    assert st.name in str(confirm_alarms[0].get("text")), confirm_alarms[0]
+    # 已完成工步再次确认：必须回执失败，而不是假成功；失败也不进报警
     eng.confirm_step(sid, "重复", "李四")
     eng._drain_manual(pipe, 1.1)
     assert results[-1]["ok"] is False, results[-1]
+    assert len([a for a in alarms if a.get("kind") == "manual_confirm"]) == 1
     # 下一帧融合信号即使 done=False，也不能把人工确认覆盖掉
     seq.update(2.0, {sid: {"progress": 0.0, "done": False, "detail": "camera"}})
     assert seq.steps[sid].done and seq.steps[sid].status == "ok"

@@ -756,7 +756,8 @@ class DetectEngine(QThread):
                     self._manual_result(cmd, False, message, step_name,
                                         at_s=rel))
                 continue
-            text = f"人工确认完成：{step_id}"
+            # 用步骤名而不是 step_id：这是报警中心/追溯里唯一的一条人工确认记录
+            text = f"人工确认完成：{step_name}"
             if operator:
                 text += f" · {operator}"
             if shift:
@@ -772,6 +773,7 @@ class DetectEngine(QThread):
                 "t": float(t_frame), "t_rel": rel, "level": "info",
                 "kind": "manual_confirm", "text": text,
                 "record_id": self._record_id, "step_id": step_id,
+                "step_name": step_name,
                 "operator": operator, "operator_id": cmd.get("operator_id", ""),
                 "shift": shift, "shift_id": cmd.get("shift_id", ""),
                 "reason": reason, "reason_code": cmd.get("reason_code", "")})
