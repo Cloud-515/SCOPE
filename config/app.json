@@ -3,9 +3,9 @@
   "theme": "dark",
   "language": "zh-CN",
   "window": {
-    "height": 900,
+    "height": 680,
     "maximized": false,
-    "width": 1657
+    "width": 1106
   },
   "live": {
     "auto_start": false,
@@ -87,7 +87,7 @@
     "retention_days": 0,
     "retention_ng_days": 0,
     "retention_ok_days": 0,
-    "shift": "",
+    "shift": "白班",
     "thumbnails": {
       "enabled": false,
       "item_px": 160,
