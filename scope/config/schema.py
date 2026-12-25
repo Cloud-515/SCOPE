@@ -760,7 +760,7 @@ def detector_label(detector: str) -> str:
 # --------------------------------------------------------------------- 数据结构
 @dataclass
 class CameraConfig:
-    source: str = "file"            # file | device | rtsp
+    source: str = "file"            # file | device | rtsp | hik
     device_index: int = 0
     rtsp: str = ""
     fallback_file: str = "参考视频.mp4"
@@ -780,17 +780,24 @@ class CameraConfig:
     backend: str = "auto"           # auto | dshow | msmf（多 USB 建议 dshow）
     fourcc: str = ""                # "" | MJPG | YUY2；多路 1080p 建议 MJPG
     buffer_size: int = 1            # CAP_PROP_BUFFERSIZE，降低实时延迟
+    # ---- 海康 USB3 Vision（source=hik，MVS SDK）----
+    hik_serial: str = ""            # 相机序列号（同型号多台时唯一绑定）
+    exposure_us: float = 8000.0     # 曝光时间，微秒（替代 OpenCV 的 -6 标度）
+    gain_db: float = 0.0            # 增益 dB
+    trigger_mode: str = "continuous"  # continuous | software | line0（硬触发）
     # ---- 标记定位（ArUco/AprilTag，可选，默认关闭） ----
     intrinsics: str = ""            # camera.json；空=按 hfov_deg 近似
     hfov_deg: float = 60.0          # 近似内参用的水平视场角
     marker: dict = field(default_factory=dict)   # 见 docs/标记定位方案.md
 
     def resolved_source(self) -> Any:
-        """返回可直接给 cv2.VideoCapture 的源。"""
+        """返回可直接给 cv2.VideoCapture 的源；海康源返回序列号。"""
         if self.source == "device":
             return self.device_index
         if self.source == "rtsp" and self.rtsp:
             return self.rtsp
+        if self.source == "hik":
+            return str(self.hik_serial or "")
         return self.fallback_file
 
 
@@ -1854,12 +1861,30 @@ def validate_station(station: Station, calib: Calibration | None,
                         f"建议仍把主视角放在 views[0]。",
                 station.id))
     dev_indices: dict[int, str] = {}
+    hik_serials: dict[str, str] = {}
     for cam in cams:
         if not bool(cam.enabled):
             continue
         cid = str(cam.id)
         if cam.source == "rtsp" and not str(cam.rtsp or "").strip():
             issues.append(Issue("error", f"相机 {cid} 选了 RTSP 但没填地址", station.id))
+        if cam.source == "hik":
+            serial = str(cam.hik_serial or "").strip()
+            if not serial:
+                issues.append(Issue(
+                    "error", f"相机 {cid} 选了海康相机但没填序列号；"
+                             f"请在选源对话框或工位页扫描后选择", station.id))
+            else:
+                key = serial.lower()
+                if key in hik_serials:
+                    issues.append(Issue(
+                        "error", f"相机 {hik_serials[key]} 与 {cid} 使用了同一个海康序列号 {serial}",
+                        station.id))
+                hik_serials[key] = cid
+            if str(cam.trigger_mode or "continuous") not in ("continuous", "software", "line0"):
+                issues.append(Issue(
+                    "error", f"相机 {cid} 的海康触发方式 {cam.trigger_mode!r} 非法"
+                             f"（continuous / software / line0）", station.id))
         if cam.source == "device":
             try:
                 idx = int(cam.device_index)
@@ -1993,7 +2018,8 @@ def station_from_dict(data: dict) -> Station:
         raw_cam = data.get("camera") or {}
         src = cams[0]
         for fname in ("id", "name", "enabled", "required", "role", "backend",
-                      "fourcc", "buffer_size", "intrinsics", "hfov_deg",
+                      "fourcc", "buffer_size", "hik_serial", "exposure_us",
+                      "gain_db", "trigger_mode", "intrinsics", "hfov_deg",
                       "marker"):
             if fname not in raw_cam:
                 setattr(cam, fname, getattr(src, fname))

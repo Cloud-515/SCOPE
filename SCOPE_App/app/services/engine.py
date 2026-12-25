@@ -264,6 +264,10 @@ def _camera_settings(cam) -> dict:
         "backend": str(getattr(cam, "backend", "auto") or "auto"),
         "fourcc": str(getattr(cam, "fourcc", "") or ""),
         "buffer_size": int(getattr(cam, "buffer_size", 1) or 1),
+        "hik_serial": str(getattr(cam, "hik_serial", "") or ""),
+        "exposure_us": float(getattr(cam, "exposure_us", 8000.0) or 0.0),
+        "gain_db": float(getattr(cam, "gain_db", 0.0) or 0.0),
+        "trigger_mode": str(getattr(cam, "trigger_mode", "continuous") or "continuous"),
     }
 
 
@@ -314,11 +318,14 @@ class EnginePipeline:
             steps = set(assigned.get(vid, set()))
             detectors = {p.detector for p in plan if p.id in steps}
             src = cam.resolved_source()
-            is_live = cam.source in ("device", "rtsp")
+            is_live = cam.source in ("device", "rtsp", "hik")
             if cam.source == "device":
                 source_desc = f"实时相机 {vid} #{cam.device_index}"
             elif cam.source == "rtsp":
                 source_desc = f"{vid} {redact_url(cam.rtsp) or 'RTSP(未填地址)'}"
+            elif cam.source == "hik":
+                source_desc = (f"海康相机 {vid} "
+                               f"{getattr(cam, 'hik_serial', '') or '未填序列号'}")
             else:
                 source_desc = f"{vid} {src}"
             if bool(getattr(cam, "mono", False)):

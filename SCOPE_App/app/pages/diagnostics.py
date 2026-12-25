@@ -806,7 +806,7 @@ class DiagnosticsPage(PageBase):
         if station is None or recipe is None or calib is None:
             QMessageBox.warning(self, "性能体检", "尚未加载工位/配方/标定。")
             return
-        if self.engine_running() and station.camera.source in ("device", "rtsp"):
+        if self.engine_running() and station.camera.source in ("device", "rtsp", "hik"):
             QMessageBox.warning(self, "性能体检",
                                 "实时相机正在检测，体检会抢设备；请先停止检测。")
             return
@@ -861,7 +861,7 @@ class DiagnosticsPage(PageBase):
         path = self.ed_track_path.text().strip()
         if not self._require_video(path, "跟踪精度"):
             return
-        if self.engine_running() and station.camera.source in ("device", "rtsp"):
+        if self.engine_running() and station.camera.source in ("device", "rtsp", "hik"):
             QMessageBox.warning(self, "跟踪精度",
                                 "实时相机正在检测；精度检查会抢设备，请先停止。")
             return
@@ -1088,7 +1088,7 @@ class DiagnosticsPage(PageBase):
             from dataclasses import replace
             station = replace(station, camera=replace(station.camera,
                                                       fallback_file=path))
-        if self.engine_running() and station.camera.source in ("device", "rtsp"):
+        if self.engine_running() and station.camera.source in ("device", "rtsp", "hik"):
             QMessageBox.warning(self, "焊环检查",
                                 "实时相机正在检测；检查会抢设备，请先停止。")
             return

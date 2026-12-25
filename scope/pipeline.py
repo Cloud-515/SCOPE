@@ -82,8 +82,11 @@ class MonoCapture:
 
 
 def _open_capture(src, settings: dict | None = None):
-    """按工位配置打开采集；Windows 多 USB 相机可显式选 DSHOW/MSMF。"""
+    """按工位配置打开采集；source=hik 走 MVS SDK，其余走 OpenCV。"""
     settings = dict(settings or {})
+    if str(settings.get("source") or "").lower() == "hik":
+        from .hik_capture import HikCapture
+        return HikCapture(settings)
     if isinstance(src, str) and "://" in src:
         params = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000]
         read_timeout = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
@@ -116,6 +119,12 @@ def _apply_capture_settings(cap, settings: dict | None) -> dict:
     """
     settings = dict(settings or {})
     src_type = str(settings.get("source") or "")
+    if getattr(cap, "is_hik", False):
+        # 海康相机在 HikCapture 构造时已下发参数并回读，这里直接返回状态。
+        status = dict(getattr(cap, "camera_status", {}) or {})
+        status.setdefault("source", "hik")
+        status.setdefault("notes", [])
+        return status
     requested = {
         "width": int(settings.get("width") or 0),
         "height": int(settings.get("height") or 0),

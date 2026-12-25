@@ -1226,16 +1226,20 @@ class MainWindow(QMainWindow):
             cam = self.station.camera
             src = cam.source
             device_index, rtsp = cam.device_index, cam.rtsp
+            hik_serial = str(getattr(cam, "hik_serial", "") or "")
             path = cam.fallback_file
         else:
             src = sel.get("source", "file")
             device_index = sel.get("device_index", 0)
             rtsp = sel.get("rtsp", "")
+            hik_serial = str(sel.get("hik_serial", "") or "")
             path = sel.get("fallback_file", "")
         if src == "device":
             return f"摄像头 #{device_index}"
         if src == "rtsp":
             return f"RTSP {redact_url(rtsp)[:36]}" if rtsp else "RTSP（未填地址）"
+        if src == "hik":
+            return f"海康相机 {hik_serial}" if hik_serial else "海康相机（未选序列号）"
         return os.path.basename(path) if path else "未选择视频文件"
 
     def _source_usable(self) -> bool:
@@ -1245,7 +1249,7 @@ class MainWindow(QMainWindow):
         src = (sel or {}).get("source") or (cam.source if cam else "file")
         if src == "rtsp":
             return bool((sel or {}).get("rtsp") or (cam.rtsp if cam else ""))
-        if src == "device":
+        if src == "device" or src == "hik":
             return True
         path = (sel or {}).get("fallback_file") or (cam.fallback_file if cam else "")
         return bool(path) and Path(path).exists()
@@ -1270,6 +1274,8 @@ class MainWindow(QMainWindow):
             dialog.rb_cam.setChecked(True)
         elif kind == "rtsp":
             dialog.rb_rtsp.setChecked(True)
+        elif kind == "hik":
+            dialog.rb_hik.setChecked(True)
         dialog._sync_pages()
         if dialog.exec() != QDialog.Accepted:
             return False
@@ -1280,6 +1286,8 @@ class MainWindow(QMainWindow):
             cam.source = sel["source"]
             cam.device_index = int(sel.get("device_index", 0))
             cam.rtsp = sel.get("rtsp", "")
+            if "hik_serial" in sel:
+                cam.hik_serial = str(sel.get("hik_serial") or "")
             if sel.get("fallback_file"):
                 cam.fallback_file = sel["fallback_file"]
             if sel.get("width"):
@@ -1319,6 +1327,7 @@ class MainWindow(QMainWindow):
                       device_index=int(sel.get("device_index", 0)),
                       rtsp=sel.get("rtsp", ""),
                       fallback_file=sel.get("fallback_file") or primary.fallback_file,
+                      hik_serial=str(sel.get("hik_serial", primary.hik_serial) or ""),
                       width=int(sel.get("width") or primary.width),
                       height=int(sel.get("height") or primary.height))
         replaced = False

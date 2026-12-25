@@ -162,6 +162,18 @@ def _job_scan_cameras(ctx) -> list:
     return found
 
 
+def _job_hik_scan(ctx) -> list:
+    from scope.hik_capture import scan_hik_devices
+    return scan_hik_devices()
+
+
+def _job_hik(ctx, settings: dict, preview: bool) -> dict:
+    from scope.hik_capture import probe_hik_capture
+    res = probe_hik_capture(settings, preview=bool(preview), timeout_s=2.0)
+    return {"kind": "hik", "info": res.get("info") or {},
+            "frame": res.get("frame")}
+
+
 class SourceDialog(QDialog):
     """视频源选择。``current`` 为工位里现有的相机配置（dict）。"""
 
@@ -170,6 +182,7 @@ class SourceDialog(QDialog):
         self.setWindowTitle("选择视频源")
         self.setMinimumWidth(620)
         self.calib = calib
+        self._cur = dict(current or {})
         self._frame = None
         self._job_meta: tuple[str, bool] = ("", False)
         self.jobs = JobRunner(self)
@@ -191,7 +204,8 @@ class SourceDialog(QDialog):
         self.rb_file = QRadioButton("导入视频文件")
         self.rb_cam = QRadioButton("使用摄像头")
         self.rb_rtsp = QRadioButton("RTSP / 网络流")
-        for rb in (self.rb_file, self.rb_cam, self.rb_rtsp):
+        self.rb_hik = QRadioButton("海康工业相机")
+        for rb in (self.rb_file, self.rb_cam, self.rb_rtsp, self.rb_hik):
             rb.toggled.connect(self._sync_pages)
             kind_row.addWidget(rb)
         kind_row.addStretch(1)
@@ -254,7 +268,27 @@ class SourceDialog(QDialog):
         self.lb_rtsp_info.setWordWrap(True)
         r.addRow("信息", self.lb_rtsp_info)
 
-        for page in (self.page_file, self.page_cam, self.page_rtsp):
+        # ---------------- 海康 USB3 工业相机页（MVS SDK）
+        self.page_hik = QWidget()
+        hk = QFormLayout(self.page_hik)
+        hk.setContentsMargins(0, 0, 0, 0)
+        hik_row = QHBoxLayout()
+        self.cb_hik = QComboBox()
+        self.cb_hik.setMinimumContentsLength(30)
+        cur_serial = str(cur.get("hik_serial", "") or "")
+        if cur_serial:
+            self.cb_hik.addItem(f"{cur_serial}", cur_serial)
+        self.btn_hik_scan = QPushButton("扫描海康相机")
+        self.btn_hik_scan.clicked.connect(self._scan_hik)
+        hik_row.addWidget(self.cb_hik, 1)
+        hik_row.addWidget(self.btn_hik_scan)
+        hk.addRow("相机", self._wrap(hik_row))
+        self.lb_hik_info = QLabel("—")
+        self.lb_hik_info.setProperty("role", "dim")
+        self.lb_hik_info.setWordWrap(True)
+        hk.addRow("信息", self.lb_hik_info)
+
+        for page in (self.page_file, self.page_cam, self.page_rtsp, self.page_hik):
             root.addWidget(page)
 
         # ---------------- 预览
@@ -294,7 +328,8 @@ class SourceDialog(QDialog):
         src = str(cur.get("source", "file"))
         self.rb_cam.setChecked(src == "device")
         self.rb_rtsp.setChecked(src == "rtsp")
-        self.rb_file.setChecked(src not in ("device", "rtsp"))
+        self.rb_hik.setChecked(src == "hik")
+        self.rb_file.setChecked(src not in ("device", "rtsp", "hik"))
         self._sync_pages()
         if self.rb_file.isChecked() and self.ed_file.text():
             self._probe_current_file()
@@ -311,6 +346,7 @@ class SourceDialog(QDialog):
         self.page_file.setVisible(self.rb_file.isChecked())
         self.page_cam.setVisible(self.rb_cam.isChecked())
         self.page_rtsp.setVisible(self.rb_rtsp.isChecked())
+        self.page_hik.setVisible(self.rb_hik.isChecked())
         if hasattr(self, "preview") and not self.jobs.busy:
             # 切换源类型后旧预览会让人误以为新源已验证
             self.preview.clear("选择后点「抓取预览」")
@@ -331,8 +367,9 @@ class SourceDialog(QDialog):
             self.lb_warn.setText("上一个探测任务还没结束，请稍候…")
 
     def _on_busy_changed(self, busy: bool) -> None:
-        for widget in (self.rb_file, self.rb_cam, self.rb_rtsp,
+        for widget in (self.rb_file, self.rb_cam, self.rb_rtsp, self.rb_hik,
                        self.btn_browse, self.btn_scan, self.btn_test,
+                       self.btn_hik_scan, self.cb_hik,
                        self.btn_preview, self.ed_file, self.ed_rtsp,
                        self.sp_index, self.btn_ok):
             widget.setEnabled(not busy)
@@ -349,6 +386,30 @@ class SourceDialog(QDialog):
                 "可用设备：" + ("、".join(found) if found
                                 else "未发现（检查是否被其他程序占用）"))
             return
+        if kind == "hikscan" or name == "hikscan":
+            devices = result or []
+            self.cb_hik.blockSignals(True)
+            keep = self._hik_serial()
+            self.cb_hik.clear()
+            for dev in devices:
+                serial = str(dev.get("serial", "") or "")
+                model = str(dev.get("model", "") or "")
+                label = f"{serial} · {model}" if serial else f"(无序列号) · {model}"
+                self.cb_hik.addItem(label, serial)
+            if keep:
+                idx = self.cb_hik.findData(keep)
+                if idx < 0:
+                    self.cb_hik.addItem(keep, keep)
+                    idx = self.cb_hik.count() - 1
+                self.cb_hik.setCurrentIndex(idx)
+            self.cb_hik.blockSignals(False)
+            if devices:
+                self.lb_hik_info.setText(
+                    f"发现 {len(devices)} 台海康相机，请选择序列号后点「抓取预览」")
+            else:
+                self.lb_hik_info.setText(
+                    "未发现海康 USB3 相机（检查电源、USB3 线和 MVS 驱动）")
+            return
         data = result or {}
         info = data.get("info") or {}
         frame = data.get("frame") if preview else None
@@ -361,6 +422,9 @@ class SourceDialog(QDialog):
         elif kind == "rtsp":
             if not self._apply_rtsp_info(info):
                 return
+        elif kind == "hik":
+            if not self._apply_hik_info(info):
+                return
         if preview:
             self._apply_preview(frame)
 
@@ -370,10 +434,14 @@ class SourceDialog(QDialog):
         text = str(message).splitlines()[0][:300] if message else "未知错误"
         if kind == "scan" or name == "scan":
             self.lb_cam_info.setText(f"扫描失败：{text}")
+        elif kind == "hikscan" or name == "hikscan":
+            self.lb_hik_info.setText(f"扫描失败：{text}")
         elif kind == "file":
             self.lb_file_info.setText(f"读取失败：{text}")
         elif kind == "camera":
             self.lb_cam_info.setText(f"探测失败：{text}")
+        elif kind == "hik":
+            self.lb_hik_info.setText(f"探测失败：{text}")
         else:
             self.lb_rtsp_info.setText(f"连接失败：{text}")
         self.preview.clear("读不到画面")
@@ -403,6 +471,20 @@ class SourceDialog(QDialog):
             return False
         self.lb_rtsp_info.setText(f"连接成功 {info['width']}×{info['height']} "
                                   f"@{info['fps']:.1f}fps")
+        self._check_calib(info["width"], info["height"])
+        return True
+
+    def _apply_hik_info(self, info: dict) -> bool:
+        if not info.get("ok"):
+            self.lb_hik_info.setText(info.get("error") or "海康相机打不开")
+            return False
+        notes = (info.get("camera") or {}).get("notes") or []
+        serial = str(info.get("serial") or "")
+        model = str(info.get("model") or "")
+        self.lb_hik_info.setText(
+            f"{serial} · {model} · {int(info['width'])}×{int(info['height'])} "
+            f"@{float(info['fps'] or 0):.1f}fps"
+            + ("；" + "；".join(notes) if notes else ""))
         self._check_calib(info["width"], info["height"])
         return True
 
@@ -454,8 +536,25 @@ class SourceDialog(QDialog):
     def _scan_cameras(self) -> None:
         self._start_job("scan", _job_scan_cameras)
 
+    def _scan_hik(self) -> None:
+        self._start_job("hikscan", _job_hik_scan)
+
     def _test_rtsp(self) -> None:
         self._start_job("rtsp", _job_rtsp, self.ed_rtsp.text().strip(), False)
+
+    def _hik_serial(self) -> str:
+        idx = self.cb_hik.currentIndex()
+        data = self.cb_hik.currentData()
+        if data:
+            return str(data).strip()
+        text = self.cb_hik.currentText().strip()
+        return text.split(" · ", 1)[0].strip() if " · " in text else text
+
+    def _hik_settings(self) -> dict:
+        settings = dict(self._cur)
+        settings["source"] = "hik"
+        settings["hik_serial"] = self._hik_serial()
+        return settings
 
     # ------------------------------------------------------------ 预览
     def _grab_preview(self) -> None:
@@ -465,6 +564,9 @@ class SourceDialog(QDialog):
         elif self.rb_cam.isChecked():
             self._start_job("camera", _job_camera, self.sp_index.value(),
                             None, True, preview=True)
+        elif self.rb_hik.isChecked():
+            self._start_job("hik", _job_hik, self._hik_settings(),
+                            True, preview=True)
         else:
             self._start_job("rtsp", _job_rtsp,
                             self.ed_rtsp.text().strip(), True, preview=True)
@@ -485,6 +587,11 @@ class SourceDialog(QDialog):
                     "rtsp": self.ed_rtsp.text().strip(),
                     "fallback_file": self.ed_file.text().strip(),
                     "width": 0, "height": 0, "save": self.ck_save.isChecked()}
+        if self.rb_hik.isChecked():
+            return {"source": "hik", "device_index": 0, "rtsp": "",
+                    "hik_serial": self._hik_serial(),
+                    "fallback_file": self.ed_file.text().strip(),
+                    "width": 0, "height": 0, "save": self.ck_save.isChecked()}
         path = self.ed_file.text().strip()
         return {"source": "file", "device_index": 0, "rtsp": "",
                 "fallback_file": path, "width": 0, "height": 0,
@@ -503,6 +610,9 @@ class SourceDialog(QDialog):
             return
         if sel["source"] == "rtsp" and not sel["rtsp"]:
             self.lb_rtsp_info.setText("请填写 RTSP 地址")
+            return
+        if sel["source"] == "hik" and not sel.get("hik_serial"):
+            self.lb_hik_info.setText("请先点「扫描海康相机」并选择一台相机")
             return
         super().accept()
 

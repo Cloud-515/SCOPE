@@ -156,6 +156,11 @@ def main() -> int:
             # 运行期窗口图标：onefile 解包到 _MEIPASS/app/assets
             "--add-data", f"{ICON.parent}{os.pathsep}app/assets",
         ]
+    # 海康 MVS Python 封装兜底：优先用本机安装的 MVS，没装 Development 时
+    # 用程序自带的 scope/vendor/MvImport（运行时 DLL 仍需本机 MVS Runtime）。
+    mvimport = ROOT / "scope" / "vendor" / "MvImport"
+    if mvimport.exists():
+        cmd += ["--add-data", f"{mvimport}{os.pathsep}scope/vendor/MvImport"]
     if VERSION_FILE.exists():
         cmd += ["--version-file", str(VERSION_FILE)]
     if not args.onedir:

@@ -226,6 +226,7 @@ class StationPage(PageBase):
         self.cb_source.addItem("视频文件", "file")
         self.cb_source.addItem("摄像头", "device")
         self.cb_source.addItem("RTSP / 网络流", "rtsp")
+        self.cb_source.addItem("海康工业相机（MVS）", "hik")
         self.cb_source.currentIndexChanged.connect(self._on_source_changed)
         form.addRow("源类型", self.cb_source)
 
@@ -280,6 +281,34 @@ class StationPage(PageBase):
         self.ed_rtsp.setPlaceholderText("rtsp://…")
         form.addRow("RTSP 地址", self.ed_rtsp)
         self.ed_rtsp.textChanged.connect(self._mark_dirty)
+
+        # ---- 海康 USB3 Vision（MVS SDK）----
+        self.cb_hik_dev = QComboBox()
+        self.cb_hik_dev.setMinimumContentsLength(22)
+        self.btn_hik_scan = QPushButton("扫描")
+        self.btn_hik_scan.clicked.connect(self._scan_hik)
+        row_hik = QWidget()
+        hh = QHBoxLayout(row_hik)
+        hh.setContentsMargins(0, 0, 0, 0)
+        hh.addWidget(self.cb_hik_dev, 1)
+        hh.addWidget(self.btn_hik_scan)
+        form.addRow("海康序列号", row_hik)
+        self.sp_exposure_us = QDoubleSpinBox()
+        self.sp_exposure_us.setRange(0.0, 1000000.0)
+        self.sp_exposure_us.setDecimals(1)
+        self.sp_exposure_us.setSuffix(" μs")
+        self.sp_exposure_us.setToolTip("海康曝光时间，单位微秒（与上方 OpenCV 曝光标度无关）。")
+        form.addRow("海康曝光", self.sp_exposure_us)
+        self.sp_gain_db = QDoubleSpinBox()
+        self.sp_gain_db.setRange(0.0, 48.0)
+        self.sp_gain_db.setDecimals(1)
+        self.sp_gain_db.setSuffix(" dB")
+        form.addRow("海康增益", self.sp_gain_db)
+        self.cb_trigger = QComboBox()
+        self.cb_trigger.addItem("连续采集", "continuous")
+        self.cb_trigger.addItem("软件触发", "software")
+        self.cb_trigger.addItem("硬触发 Line0", "line0")
+        form.addRow("触发方式", self.cb_trigger)
 
         self.sp_width = QSpinBox()
         self.sp_width.setRange(0, 8192)
@@ -378,12 +407,15 @@ class StationPage(PageBase):
         form.addRow("", self.preview)
         note = QLabel("探测/预览会占用相机；如果主程序正在检测同一个相机，请先停止。"
                       "多路 USB 相机建议 DirectShow + MJPG，并把相机分散到不同 USB 控制器。\n"
+                      "海康工业相机走 MVS SDK：先扫描并选择序列号；曝光单位 µs，"
+                      "触发方式默认连续采集。\n"
                       "每个视角必须在标定文件里有同名视图；ROI 可以各画各的，组名保持一致。")
         note.setWordWrap(True)
         note.setProperty("role", "dim")
         form.addRow("", note)
         for widget in (self.sp_device, self.sp_width, self.sp_height, self.sp_fps,
-                       self.sp_exposure, self.sp_buffer):
+                       self.sp_exposure, self.sp_exposure_us, self.sp_gain_db,
+                       self.sp_buffer):
             widget.valueChanged.connect(self._mark_dirty)
         for widget in (self.ed_cam_id, self.ed_cam_name, self.cb_backend,
                        self.cb_fourcc):
@@ -391,6 +423,8 @@ class StationPage(PageBase):
                 widget.textChanged.connect(self._mark_dirty)
             elif hasattr(widget, "currentTextChanged"):
                 widget.currentTextChanged.connect(self._mark_dirty)
+        self.cb_hik_dev.currentIndexChanged.connect(self._mark_dirty)
+        self.cb_trigger.currentIndexChanged.connect(self._mark_dirty)
         self.ck_cam_enabled.toggled.connect(self._mark_dirty)
         self.ck_cam_required.toggled.connect(self._mark_dirty)
         self.cb_cam_role.currentIndexChanged.connect(self._mark_dirty)
@@ -647,8 +681,9 @@ class StationPage(PageBase):
             item = QListWidgetItem(
                 f"{cam.id}  {cam.name} · {role} · {flags} · "
                 f"{self._camera_view_status(cam)}")
-            item.setToolTip(f"{cam.id} / {cam.name} · {cam.source} "
-                            f"#{cam.device_index if cam.source == 'device' else ''}")
+            serial_tip = (f"海康 {cam.hik_serial}" if cam.source == "hik"
+                          else f"#{cam.device_index if cam.source == 'device' else ''}")
+            item.setToolTip(f"{cam.id} / {cam.name} · {cam.source} {serial_tip}")
             self.cam_list.addItem(item)
         self.cam_list.blockSignals(False)
         if not self._cameras:
@@ -710,6 +745,23 @@ class StationPage(PageBase):
         self.ck_lock_exp.setChecked(bool(cam.lock_exposure))
         self.sp_exposure.setValue(float(cam.exposure))
         self.ck_lock_wb.setChecked(bool(cam.lock_white_balance))
+        serial = str(getattr(cam, "hik_serial", "") or "")
+        self.cb_hik_dev.blockSignals(True)
+        idx_hik = self.cb_hik_dev.findData(serial) if serial else -1
+        if serial and idx_hik < 0:
+            self.cb_hik_dev.addItem(serial, serial)
+            idx_hik = self.cb_hik_dev.count() - 1
+        if idx_hik >= 0:
+            self.cb_hik_dev.setCurrentIndex(idx_hik)
+        else:
+            self.cb_hik_dev.setCurrentIndex(-1)
+        self.cb_hik_dev.blockSignals(False)
+        self.sp_exposure_us.setValue(float(getattr(cam, "exposure_us", 8000.0) or 0.0))
+        self.sp_gain_db.setValue(float(getattr(cam, "gain_db", 0.0) or 0.0))
+        tid = self.cb_trigger.findData(
+            str(getattr(cam, "trigger_mode", "continuous") or "continuous"))
+        self.cb_trigger.setCurrentIndex(max(0, tid))
+        self._on_source_changed()
         self.lbl_marker.setText(self._marker_summary(cam))
         self._update_calib_view_label()
 
@@ -767,6 +819,10 @@ class StationPage(PageBase):
         cam.lock_exposure = bool(self.ck_lock_exp.isChecked())
         cam.exposure = float(self.sp_exposure.value())
         cam.lock_white_balance = bool(self.ck_lock_wb.isChecked())
+        cam.hik_serial = str(self.cb_hik_dev.currentData() or "").strip()
+        cam.exposure_us = float(self.sp_exposure_us.value())
+        cam.gain_db = float(self.sp_gain_db.value())
+        cam.trigger_mode = str(self.cb_trigger.currentData() or "continuous")
         return cam
 
     def _unique_cam_id(self) -> str:
@@ -1144,12 +1200,30 @@ class StationPage(PageBase):
     # ------------------------------------------------------------ 相机测试
     def _on_source_changed(self, *_args) -> None:
         src = str(self.cb_source.currentData() or "file")
+        is_hik = src == "hik"
         self.ed_file.setEnabled(src == "file")
         self.btn_browse.setEnabled(src == "file")
         self.sp_device.setEnabled(src == "device")
         self.ed_rtsp.setEnabled(src == "rtsp")
+        self.cb_hik_dev.setEnabled(is_hik)
+        self.btn_hik_scan.setEnabled(is_hik and not self.jobs.busy)
+        self.sp_exposure_us.setEnabled(is_hik)
+        self.sp_gain_db.setEnabled(is_hik)
+        self.cb_trigger.setEnabled(is_hik)
+        self.sp_exposure.setEnabled(not is_hik)
+        self.cb_backend.setEnabled(not is_hik)
+        self.cb_fourcc.setEnabled(not is_hik)
         if not self._loading:
             self._mark_dirty()
+
+    def _scan_hik(self) -> None:
+        if self.jobs.busy:
+            self.status.setText("已有探测任务在跑")
+            return
+        from scope.hik_capture import scan_hik_devices
+        self.btn_hik_scan.setEnabled(False)
+        self.status.setText("正在扫描海康相机…")
+        self.jobs.start("hikscan", lambda _ctx: scan_hik_devices())
 
     def _browse_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1175,6 +1249,10 @@ class StationPage(PageBase):
             index = int(cam.device_index)
             settings = asdict(cam)
             fn = lambda _ctx: probe_camera(index, settings)
+        elif src == "hik":
+            from scope.hik_capture import probe_hik
+            settings = asdict(cam)
+            fn = lambda _ctx: probe_hik(settings)
         else:
             url = cam.rtsp
             fn = lambda _ctx: probe_stream(url)
@@ -1192,11 +1270,16 @@ class StationPage(PageBase):
             self.status.setText("已有探测任务在跑")
             return
         src = str(cam.source)
+        self.btn_preview.setEnabled(False)
+        self.status.setText(f"正在抓取视角 {cam.id} 的预览帧…")
+        if src == "hik":
+            from scope.hik_capture import grab_hik_frame
+            settings = asdict(cam)
+            self.jobs.start("preview", lambda _ctx: grab_hik_frame(settings))
+            return
         source = (cam.fallback_file if src == "file" else
                   cam.device_index if src == "device" else cam.rtsp)
         is_cam = src in ("device", "rtsp")
-        self.btn_preview.setEnabled(False)
-        self.status.setText(f"正在抓取视角 {cam.id} 的预览帧…")
         self.jobs.start("preview", lambda _ctx: grab_frame(source, is_cam))
 
     def _capture_reference(self) -> None:
@@ -1213,11 +1296,16 @@ class StationPage(PageBase):
             self.status.setText("已有探测任务在跑")
             return
         src = str(cam.source)
+        self.btn_ref_frame.setEnabled(False)
+        self.status.setText(f"正在抓取视角 {cam.id} 的参考帧…")
+        if src == "hik":
+            from scope.hik_capture import grab_hik_frame
+            settings = asdict(cam)
+            self.jobs.start("ref", lambda _ctx: grab_hik_frame(settings))
+            return
         source = (cam.fallback_file if src == "file" else
                   cam.device_index if src == "device" else cam.rtsp)
         is_cam = src in ("device", "rtsp")
-        self.btn_ref_frame.setEnabled(False)
-        self.status.setText(f"正在抓取视角 {cam.id} 的参考帧…")
         self.jobs.start("ref", lambda _ctx: grab_frame(source, is_cam))
 
     def _save_reference_frame(self, frame) -> None:
@@ -1262,6 +1350,32 @@ class StationPage(PageBase):
         self.jobs.log.connect(lambda _name, text: self.status.setText(text))
 
     def _on_job_finished(self, name: str, result) -> None:
+        if name == "hikscan":
+            self.btn_hik_scan.setEnabled(
+                str(self.cb_source.currentData() or "") == "hik")
+            devices = result or []
+            keep = str(self.cb_hik_dev.currentData() or "")
+            self.cb_hik_dev.blockSignals(True)
+            self.cb_hik_dev.clear()
+            for dev in devices:
+                serial = str(dev.get("serial", "") or "")
+                model = str(dev.get("model", "") or "")
+                label = f"{serial} · {model}" if serial else f"(无序列号) · {model}"
+                self.cb_hik_dev.addItem(label, serial)
+            if keep:
+                idx = self.cb_hik_dev.findData(keep)
+                if idx < 0:
+                    self.cb_hik_dev.addItem(keep, keep)
+                    idx = self.cb_hik_dev.count() - 1
+                self.cb_hik_dev.setCurrentIndex(idx)
+            elif self.cb_hik_dev.count():
+                self.cb_hik_dev.setCurrentIndex(0)
+            self.cb_hik_dev.blockSignals(False)
+            self.status.setText(
+                f"发现 {len(devices)} 台海康相机" if devices
+                else "未发现海康 USB3 相机（检查电源/USB3 线/MVS 驱动）")
+            self._mark_dirty()
+            return
         if name == "probe":
             self.btn_probe.setEnabled(True)
             if isinstance(result, dict) and result.get("ok"):
@@ -1296,6 +1410,9 @@ class StationPage(PageBase):
         self.btn_preview.setEnabled(True)
         if hasattr(self, "btn_ref_frame"):
             self.btn_ref_frame.setEnabled(True)
+        if hasattr(self, "btn_hik_scan"):
+            self.btn_hik_scan.setEnabled(
+                str(self.cb_source.currentData() or "") == "hik")
         self.status.setText(f"{name} 失败：{message.splitlines()[0]}")
 
     # ------------------------------------------------------------ 绑定/脏状态
