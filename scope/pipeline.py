@@ -719,7 +719,10 @@ class ScopePipeline:
             "ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "ok": bool(loc.ok), "state": str(loc.state),
             "holding": bool(getattr(loc, "holding", False)),
+            "predicted": bool(getattr(loc, "predicted", False)),
+            "degraded": bool(getattr(loc, "degraded", False)),
             "ids": [int(v) for v in (loc.ids or ())],
+            "det_ids": [int(v) for v in (md.get("det_ids") or ())],
             "tip": ([round(float(v), 1) for v in loc.tip_px]
                     if loc.tip_px is not None else None),
             "lost_frames": int(getattr(loc, "lost_frames", 0) or 0),
@@ -1044,6 +1047,8 @@ class ScopePipeline:
                 loc = self._marker_loc
                 usable = bool(loc is not None and loc.ok
                               and loc.tip_px is not None)
+                predicted = bool(getattr(loc, "predicted", False))
+                degraded = bool(getattr(loc, "degraded", False))
                 params = p.params or {}
                 if usable and int(params.get("require_stable", 0) or 0):
                     usable = bool(getattr(loc, "stable", False))
@@ -1063,14 +1068,21 @@ class ScopePipeline:
                     need = max(1e-6, float(p.complete.need))
                 else:
                     need = 1.0
-                done = bool(usable and progress >= need)
+                # 短时预测/单码降级帧只保持显示/重捕连续，不单独把定位工步
+                # 判完成；至少要有真实多码检出帧落在驻留窗口内。
+                done = bool(usable and progress >= need
+                            and not predicted and not degraded)
                 if usable:
                     tx, ty = (float(loc.tip_px[0]), float(loc.tip_px[1]))
                     detail = f"批头 ({tx:.0f},{ty:.0f}) px · {loc.state}"
                     if loc.ids:
                         detail += " · 码 " + ",".join(
                             str(v) for v in loc.ids)
-                    if getattr(loc, "stable", False):
+                    if predicted:
+                        detail += " · 预测"
+                    elif degraded:
+                        detail += " · 单码"
+                    elif getattr(loc, "stable", False):
                         detail += " · 稳定"
                     elif hold_s > 0 and not done:
                         detail += f" · {elapsed:.1f}/{hold_s:g}s"

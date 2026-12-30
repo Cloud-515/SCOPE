@@ -725,6 +725,8 @@ class MarkerLocalization:
     ids: list = field(default_factory=list)
     lost_frames: int = 0
     holding: bool = False
+    predicted: bool = False               # 本帧为短时运动预测（无真实检出）
+    degraded: bool = False                # 单码降级位姿（仅 1 个 Board 码可见）
     tracked: bool = False                 # 本帧是光流跟踪（未重新解码）
     stable: bool = False                  # 多帧稳定输出 stable=YES
     corner_window: bool = False           # 本帧输出是否来自静止多帧角点级优化
@@ -747,6 +749,7 @@ class MarkerLocalization:
             "axis_px": self.axis_px, "conf": self.conf, "rms_px": self.rms_px,
             "edge_px": self.edge_px, "ids": self.ids,
             "lost_frames": self.lost_frames, "holding": self.holding,
+            "predicted": self.predicted, "degraded": self.degraded,
             "tracked": self.tracked, "stable": self.stable,
             "corner_window": self.corner_window,
             "samples": self.samples, "t_std_mm": self.t_std_mm,
@@ -1851,11 +1854,16 @@ class MarkerToolLocalizer:
         self._board_last_tvec = None
         self._board_last_rotation = None
         self._board_last_t = -1e9
+        self._board_vel_t = np.zeros(3, np.float64)
+        self._board_vel_w = np.zeros(3, np.float64)
         self._board_pending_rvec = None
         self._board_pending_tvec = None
         self._board_pending_rotation = None
         self._board_pending_t = -1e9
         self._board_pending_count = 0
+        self._last_intr = None
+        self._last_origin_work = None
+        self._last_track_box_work = None
         self._stabilizer = None
         self._fallback = None
         self._prev_gray = None
@@ -2030,7 +2038,8 @@ class MarkerToolLocalizer:
         self._last_reason_extra = ""
         self._diag = {"roi": False, "full": False, "zoom": False,
                       "fallback": False, "scale": None, "box_px": None,
-                      "full_ms": None, "refine_ms": None, "refine_n": None}
+                      "full_ms": None, "refine_ms": None, "refine_n": None,
+                      "det_ids": []}
         if not self.enabled:
             return MarkerLocalization(state="off", reason=self._disabled_reason)
         if bgr is None or getattr(bgr, "size", 0) == 0:
@@ -2054,8 +2063,12 @@ class MarkerToolLocalizer:
         # 角点短时中值（光流跟踪帧不做中值）
         markers = self._smoother.apply(markers, time.monotonic())
         if self.pose_mode == "board" and self.board_confirm_hits > 0:
-            # 单帧误检/闪烁不进入联合解，也不出现移开后的滞留框
-            markers = self._gate.filter(markers, self.board_confirm_hits)
+            # 单帧误检/闪烁不进入联合解，也不出现移开后的滞留框；
+            # 但已经连续锁定后，新转到正面的侧码/顶码不再等两帧，
+            # 否则翻转或换面时旧码离开、新码被门控扣住，会瞬间只剩 1 个码。
+            required_hits = (1 if self._can_use_board_previous()
+                             else self.board_confirm_hits)
+            markers = self._gate.filter(markers, required_hits)
             if not markers:
                 return self._lose("Board 标记确认中",
                                   self._last_search_gray)
@@ -2144,12 +2157,22 @@ class MarkerToolLocalizer:
         self._last_edge = edge_px
         self._last_ids = list(pose.used_ids)
         self._last_ok_t = time.monotonic()
+        self._last_intr = xintr
+        try:
+            self._last_origin_work = (float(pose.marker_center_px[0]),
+                                      float(pose.marker_center_px[1]))
+        except Exception:                             # noqa: BLE001
+            self._last_origin_work = None
+        self._last_track_box_work = (
+            tuple(float(v) for v in self._track_box)
+            if self._track_box is not None else None)
         state = "tracking" if was_tracked else "ok"
         return MarkerLocalization(
             ok=True, state=state, tip_px=tip, axis_px=axis, conf=float(conf),
             rms_px=float(pose.reproj_rms_px), edge_px=edge_px,
             ids=list(pose.used_ids), lost_frames=0, reason="",
             tracked=was_tracked, stable=bool(pose.is_stable),
+            degraded=bool(pose.degraded),
             corner_window=bool(pose.used_corner_window),
             samples=int(pose.stability_samples),
             t_std_mm=float(pose.translation_std_mm),
@@ -2217,22 +2240,53 @@ class MarkerToolLocalizer:
         full_reason = reason
         if diag.get("hint"):
             full_reason = f"{reason}；{diag['hint']}"
+        now = time.monotonic()
         hold_ok = (self._last_tip is not None
                    and self._lost <= self.hold_frames
-                   and (time.monotonic() - self._last_ok_t)
-                   <= self.hold_seconds)
+                   and (now - self._last_ok_t) <= self.hold_seconds)
         if hold_ok:
             decay = max(0.3, 1.0 - 0.06 * self._lost)
+            tip_px = self._last_tip
+            axis_px = self._last_axis
+            predicted = False
+            if self.pose_mode == "board" and self._last_intr is not None:
+                pred = self._board_prediction(now)
+                if pred is not None:
+                    rvec_p, tvec_p, rot_p, _age = pred
+                    try:
+                        origin_px, tip_w, axis_p = self._project_pose_metrics(
+                            rvec_p, tvec_p, rot_p, self._last_intr)
+                        inv = 1.0 / max(1e-6, float(self.input_scale))
+                        cand_tip = (float(tip_w[0]) * inv,
+                                    float(tip_w[1]) * inv)
+                        if (math.isfinite(cand_tip[0])
+                                and math.isfinite(cand_tip[1])):
+                            tip_px = cand_tip
+                            axis_px = (float(axis_p[0]), float(axis_p[1]))
+                            predicted = True
+                            base_box = self._last_track_box_work
+                            base_org = self._last_origin_work
+                            if base_box is not None and base_org is not None:
+                                dx = float(origin_px[0] - base_org[0])
+                                dy = float(origin_px[1] - base_org[1])
+                                if abs(dx) <= 1600.0 and abs(dy) <= 1600.0:
+                                    self._track_box = (
+                                        base_box[0] + dx, base_box[1] + dy,
+                                        base_box[2] + dx, base_box[3] + dy)
+                    except Exception:                 # noqa: BLE001
+                        pass
             return MarkerLocalization(
-                ok=True, state="hold", tip_px=self._last_tip,
-                axis_px=self._last_axis,
+                ok=True, state="hold", tip_px=tip_px, axis_px=axis_px,
                 conf=float(self._last_conf() * decay),
                 rms_px=self._last_rms, edge_px=self._last_edge,
                 ids=list(self._last_ids), lost_frames=self._lost,
-                holding=True, reason=full_reason, pose=pose, info=diag,
+                holding=True, predicted=bool(predicted),
+                degraded=bool(getattr(self._last_pose, "degraded", False)),
+                reason=full_reason, pose=pose, info=diag,
                 tip_dwell_s=float(dwell[0]), tip_stable=bool(dwell[1]),
                 tip_dev_mm=float(dwell[2]))
         state = "fallback" if self._lost >= self.fallback_after else "lost"
+        self._track_box = None
         # 完全丢失后清掉平滑状态，重新捕获时不要把旧姿态混进来
         self._filt_p = None
         self._filt_v = None
@@ -2358,6 +2412,14 @@ class MarkerToolLocalizer:
                 m.center = (m.center[0] + ox, m.center[1] + oy)
         return markers
 
+    def _hold_active(self, now: float | None = None) -> bool:
+        """当前是否还处于短时保持/预测窗口内。"""
+        if self._last_tip is None:
+            return False
+        now = time.monotonic() if now is None else float(now)
+        return (self._lost < self.hold_frames
+                and (now - self._last_ok_t) <= self.hold_seconds)
+
     def _heavy_retry_due(self, now: float) -> bool:
         """放宽检测/局部放大这类昂贵重试的节流门。"""
         if now - self._last_heavy_t < self.heavy_retry_s:
@@ -2435,6 +2497,8 @@ class MarkerToolLocalizer:
                 markers = self._detect_with_fallback(
                     gray, bx0, by0, allow_fallback=False,
                     min_edge_px=self._min_edge_input())
+                self._diag["det_ids"] = sorted(
+                    int(m.id) for m in markers)
                 # 局部放大重解：只补尚未检出的码（与 C# DetectTrackedRegions 一致）
                 if (self._needs_fallback(markers) and self.zoom_retry
                         and self._tracks and heavy
@@ -2463,9 +2527,12 @@ class MarkerToolLocalizer:
                 if markers:
                     # 部分命中：仍然刷新单码轨迹，但不让 track_box 缩水
                     self._update_track(markers)
-                if self._roi_miss < self.roi_miss_limit:
+                if (self._roi_miss < self.roi_miss_limit):
                     self._remember_gray(gray_full)
                     return markers
+                # ROI 连续未命中后回到全图搜索（stride=1 时下一帧即可重捕）；
+                # 不能因为 hold 预测仍有效就堵住全图搜索，否则快速平移时
+                # ROI 框跟丢会把整个 hold 窗口都耗在错误的局部框里。
                 self._track_box = None
                 roi_markers = list(markers)
                 # 不在同一帧继续叠全图搜索：留到下一帧错峰执行，
@@ -2484,6 +2551,7 @@ class MarkerToolLocalizer:
         markers = self._detect_full(
             bgr,
             allow_fallback=(heavy and self._fallback_allowed(t_start)))
+        self._diag["det_ids"] = sorted(int(m.id) for m in markers)
         self._diag["full_ms"] = round(
             (time.perf_counter() - t_full) * 1000.0, 1)
         if roi_markers:
@@ -2937,11 +3005,16 @@ class MarkerToolLocalizer:
         self._board_last_tvec = None
         self._board_last_rotation = None
         self._board_last_t = -1e9
+        self._board_vel_t = np.zeros(3, np.float64)
+        self._board_vel_w = np.zeros(3, np.float64)
         self._board_pending_rvec = None
         self._board_pending_tvec = None
         self._board_pending_rotation = None
         self._board_pending_t = -1e9
         self._board_pending_count = 0
+        self._last_intr = None
+        self._last_origin_work = None
+        self._last_track_box_work = None
 
     def _pose_board(self, markers: list, intr: Intrinsics,
                     enable_continuity: bool = True) -> MarkerPose | None:
@@ -2982,6 +3055,11 @@ class MarkerToolLocalizer:
         used = sorted(pool, key=lambda m: int(m.id))
         rejected: list = []
         if len(used) < self.board_min_markers:
+            if len(used) == 1:
+                single = self._pose_board_single(
+                    used[0], board, intr, visible, unknown, list(rejected))
+                if single is not None:
+                    return single
             self._last_reason_extra = (
                 f"Board 位姿至少需要 {self.board_min_markers} 个标记；"
                 f"当前只看到 {len(used)} 个")
@@ -3052,6 +3130,118 @@ class MarkerToolLocalizer:
             visible_ids=sorted(visible), unknown_ids=sorted(set(unknown)),
             rejected_ids=sorted(rejected), residuals=residue,
             degraded=bool(len(used) == 1), edge_px=edge)
+
+    def _pose_board_single(self, marker: DetectedMarker, board: ToolBoard,
+                           intr: Intrinsics, visible: dict, unknown: list,
+                           rejected: list) -> MarkerPose | None:
+        """仅 1 个 Board 码可见时的降级位姿：用上一帧/预测位姿选分支。
+
+        翻转/晃动时常见只剩顶码（ID 0）或单个侧码可见；平面单码 PnP 有
+        镜像二义性，这里同时取 IPPE 两个解 + 上一帧初值迭代解，选最贴近
+        预测轨迹且重投影/法线都合格的一支，标记 degraded 供上层决定是否
+        计入工步完成。
+        """
+        now = time.monotonic()
+        prev_R = prev_t = None
+        pred = self._board_prediction(now)
+        if pred is not None:
+            _rvec_p, tvec_p, R_p, _age = pred
+            prev_R = np.asarray(R_p, np.float64)
+            prev_t = np.asarray(tvec_p, np.float64).reshape(3)
+        elif self._can_use_board_previous(now):
+            prev_R = np.asarray(self._board_last_rotation, np.float64)
+            prev_t = np.asarray(self._board_last_tvec,
+                                np.float64).reshape(3)
+        if prev_R is None or prev_t is None:
+            return None
+        definition = board.find(int(marker.id))
+        if definition is None:
+            return None
+        obj = np.asarray(definition.corners_mm, np.float32).reshape(-1, 3)
+        img = np.asarray(marker.corners, np.float64).reshape(-1, 2)
+        candidates = []
+        try:
+            _n, rvecs, tvecs, _reproj = cv2.solvePnPGeneric(
+                obj, img, intr.matrix(), intr.dist(), None, None, False,
+                cv2.SOLVEPNP_IPPE)
+            for rv, tv in zip(rvecs or [], tvecs or []):
+                candidates.append((np.asarray(rv, np.float64).reshape(3, 1),
+                                   np.asarray(tv, np.float64).reshape(3)))
+        except Exception:                             # noqa: BLE001
+            pass
+        try:
+            rv0 = cv2.Rodrigues(prev_R)[0].reshape(3, 1)
+            tv0 = prev_t.reshape(3, 1).copy()
+            ok, rv, tv = cv2.solvePnP(
+                obj, img, intr.matrix(), intr.dist(), rv0, tv0, True,
+                cv2.SOLVEPNP_ITERATIVE)
+            if ok:
+                candidates.append((np.asarray(rv, np.float64).reshape(3, 1),
+                                   np.asarray(tv, np.float64).reshape(3)))
+        except Exception:                             # noqa: BLE001
+            pass
+        dt_last = min(0.25, max(0.0, now - float(self._board_last_t)))
+        tol_t = max(80.0, 35.0 + 1200.0 * dt_last)
+        tol_r = max(28.0, 12.0 + 240.0 * dt_last)
+        rms_limit = max(2.0, min(float(self.max_reproj_px), 3.0))
+        best = None
+        for rvec, tvec in candidates:
+            if not (np.isfinite(rvec).all() and np.isfinite(tvec).all()):
+                continue
+            if float(tvec[2]) <= 1e-3:
+                continue
+            try:
+                rotation = cv2.Rodrigues(rvec)[0]
+            except cv2.error:
+                continue
+            if not _normals_face_camera([marker], board, rotation, tvec):
+                continue
+            rms = _reproj_rms(obj, img, rvec, tvec, intr)
+            if rms > rms_limit:
+                continue
+            err_t = float(np.linalg.norm(tvec - prev_t))
+            err_r = _axis_tilt_deg(rotation, prev_R)
+            if err_t > tol_t or err_r > tol_r:
+                continue
+            score = err_t / 50.0 + err_r / 15.0 + rms
+            if best is None or score < best[0]:
+                best = (score, rvec, tvec, rotation, rms)
+        if best is None:
+            return None
+        _score, rvec, tvec, rotation, rms = best
+        # 单码候选已经在上面按预测位姿/法线/重投影筛过分支，不再套二次
+        # 待确认门控（否则单码重建期每帧都进 pending 反而连不上）；
+        # 速度用低权重更新，避免单码深度噪声带抖主状态。
+        self._remember_board_pose(rvec, tvec, rotation, now=now,
+                                  vel_weight=0.25)
+        origin_cam = np.asarray(tvec, np.float64).reshape(3)
+        local_tip = np.array([0.0, 0.0, -self.tip_offset_mm], np.float64)
+        tip_cam = rotation @ local_tip + origin_cam
+        axis_end = (rotation @ np.array([0.0, 0.0, -50.0], np.float64)
+                    + tip_cam)
+        r0 = np.zeros((3, 1), np.float64)
+        t0 = np.zeros((3, 1), np.float64)
+        pts, _ = cv2.projectPoints(
+            np.asarray([origin_cam, tip_cam, axis_end], np.float32)
+            .reshape(-1, 1, 3), r0, t0, intr.matrix(), intr.dist())
+        pts = pts.reshape(-1, 2)
+        origin_px = tuple(float(v) for v in pts[0])
+        tip_px = tuple(float(v) for v in pts[1])
+        axis = _unit(pts[2] - pts[1])
+        valid = bool(np.isfinite(tvec).all() and origin_cam[2] > 0
+                     and np.isfinite(pts).all())
+        return MarkerPose(
+            rvec=np.asarray(rvec, np.float64).reshape(3, 1),
+            tvec=origin_cam, rotation=rotation,
+            reproj_rms_px=float(rms), tip_camera_mm=tip_cam,
+            tip_px=tip_px, marker_center_px=origin_px, axis_px=axis,
+            corners=[(int(marker.id), marker.corners.copy())],
+            geometry_valid=valid, used_ids=[int(marker.id)],
+            visible_ids=sorted(visible), unknown_ids=sorted(set(unknown)),
+            rejected_ids=sorted(rejected),
+            residuals=[{"id": int(marker.id), "rms_px": float(rms),
+                        "used": True}],
+            degraded=True, edge_px=float(marker.edge_avg_px))
 
     # ------------------------------------------------ Board 求解/连续性
     def _solve_board_robust(self, markers: list, board: ToolBoard,
@@ -3159,12 +3349,13 @@ class MarkerToolLocalizer:
                            rotation=rotation, rms=rms,
                            residuals=residuals.tolist())
 
-    def _can_use_board_previous(self) -> bool:
-        return (self._board_last_rvec is not None
-                and self._board_last_tvec is not None
-                and self._board_last_rotation is not None
-                and time.monotonic() - self._board_last_t
-                <= self.continuity_max_age_s)
+    def _can_use_board_previous(self, now: float | None = None) -> bool:
+        if (self._board_last_rvec is None
+                or self._board_last_tvec is None
+                or self._board_last_rotation is None):
+            return False
+        now = time.monotonic() if now is None else float(now)
+        return now - self._board_last_t <= self.continuity_max_age_s
 
     def _board_close_to_previous(self, solve) -> bool:
         dt = float(np.linalg.norm(solve.tvec.reshape(3)
@@ -3172,31 +3363,135 @@ class MarkerToolLocalizer:
         dr = _axis_tilt_deg(solve.rotation, self._board_last_rotation)
         return dt <= 8.0 and dr <= 5.0
 
+    @staticmethod
+    def _predict_board_pose_from(tvec, rotation, vel_t, vel_w, dt):
+        """按常速度外推板位姿（mm / rad，相机系）。"""
+        dt = max(0.0, float(dt))
+        tv = np.asarray(tvec, np.float64).reshape(3).copy()
+        tv = tv + np.asarray(vel_t, np.float64).reshape(3) * dt
+        w = np.asarray(vel_w, np.float64).reshape(3) * dt
+        R = np.asarray(rotation, np.float64).copy()
+        ang = float(np.linalg.norm(w))
+        if ang > 1e-9:
+            try:
+                dR = cv2.Rodrigues(w.reshape(3, 1))[0]
+                R = dR @ R
+            except cv2.error:
+                pass
+        return tv, R
+
+    def _board_prediction(self, now: float | None = None):
+        """给失锁帧提供短时位姿预测；返回 (rvec, tvec, rotation, age) 或 None。"""
+        if (self._board_last_rvec is None
+                or self._board_last_tvec is None
+                or self._board_last_rotation is None):
+            return None
+        now = time.monotonic() if now is None else float(now)
+        age = max(0.0, now - float(self._board_last_t))
+        hold = max(0.1, float(self.hold_seconds))
+        if age > max(hold, 0.3):
+            return None
+        # 常速度外推最多到 hold 窗口（0.25s 上限），并随失锁时长温和衰减
+        dt = min(age, 0.25)
+        decay = max(0.5, 1.0 - 0.5 * min(1.0, age / max(0.25, hold)))
+        tv, R = self._predict_board_pose_from(
+            self._board_last_tvec, self._board_last_rotation,
+            self._board_vel_t * decay, self._board_vel_w * decay, dt)
+        if not (np.isfinite(tv).all() and np.isfinite(R).all()):
+            return None
+        try:
+            rvec = cv2.Rodrigues(R)[0]
+        except cv2.error:
+            return None
+        return rvec, tv, R, age
+
+    def _project_pose_metrics(self, rvec, tvec, rotation, intr):
+        """把已解位姿的两个关键点/轴向投影到图像像素（work 坐标）。"""
+        local_tip = np.array([0.0, 0.0, -self.tip_offset_mm], np.float64)
+        origin = np.asarray(tvec, np.float64).reshape(3)
+        tip_cam = np.asarray(rotation, np.float64) @ local_tip + origin
+        axis_end = (np.asarray(rotation, np.float64)
+                    @ np.array([0.0, 0.0, -50.0], np.float64) + tip_cam)
+        r0 = np.zeros((3, 1), np.float64)
+        t0 = np.zeros((3, 1), np.float64)
+        pts, _ = cv2.projectPoints(
+            np.asarray([origin, tip_cam, axis_end], np.float32)
+            .reshape(-1, 1, 3), r0, t0, intr.matrix(), intr.dist())
+        pts = pts.reshape(-1, 2)
+        axis = _unit(pts[2] - pts[1])
+        return pts[0], pts[1], axis
+
     def _accept_board_continuity(self, rvec, tvec, rotation,
-                                 enabled: bool) -> bool:
+                                 enabled: bool,
+                                 now: float | None = None,
+                                 vel_weight: float = 0.5) -> bool:
         if not enabled:
             return True
-        now = time.monotonic()
+        now = time.monotonic() if now is None else float(now)
         tvec = np.asarray(tvec, np.float64).reshape(3)
-        if not self._can_use_board_previous():
-            self._remember_board_pose(rvec, tvec, rotation)
+        if not self._can_use_board_previous(now):
+            self._remember_board_pose(rvec, tvec, rotation, now=now,
+                                      vel_weight=vel_weight)
             return True
         last_t = np.asarray(self._board_last_tvec, np.float64).reshape(3)
-        dt = float(np.linalg.norm(tvec - last_t))
-        # 只门控尖端平移和工具轴倾角；绕工具轴的 roll 可以任意快。
-        dr = _axis_tilt_deg(rotation, self._board_last_rotation)
-        if dt <= 8.0 and dr <= 5.0:
-            self._remember_board_pose(rvec, tvec, rotation)
+        dt = max(0.0, now - float(self._board_last_t))
+        # 1) 先按常速度预测当前位姿，和预测比较而不是和上一帧原始值比较，
+        #    这样持续晃动/快速平移不会被固定阈值反复拒绝。
+        pred_t, pred_R = self._predict_board_pose_from(
+            self._board_last_tvec, self._board_last_rotation,
+            self._board_vel_t, self._board_vel_w, dt)
+        err_t = float(np.linalg.norm(tvec - pred_t))
+        err_r = _axis_tilt_deg(rotation, pred_R)
+        tol_t = 12.0 + 400.0 * dt      # 60fps 采集时仍有 ~20~24mm 余量
+        tol_r = 8.0 + 250.0 * dt
+        if err_t <= tol_t and err_r <= tol_r:
+            self._remember_board_pose(rvec, tvec, rotation, now=now,
+                                      vel_weight=vel_weight)
             return True
-        pending_ok = (
-            self._board_pending_tvec is not None
-            and self._board_pending_rotation is not None
-            and now - self._board_pending_t <= self.continuity_max_age_s
-            and float(np.linalg.norm(
-                tvec - np.asarray(self._board_pending_tvec).reshape(3)))
-            <= 8.0
-            and _axis_tilt_deg(rotation, self._board_pending_rotation) <= 5.0)
-        if not pending_ok:
+
+        # 2) 运动突变（起步/换向/翻转）：单帧位移按合理手速和翻转角速度
+        #    做上限检查，再用“外推后的 pending 轨迹”确认第二帧，避免真运动被误杀。
+        disp = float(np.linalg.norm(tvec - last_t))
+        drot = _axis_tilt_deg(rotation, self._board_last_rotation)
+        dt_lim = min(dt, 0.25)
+        disp_lim = 12.0 + 2200.0 * max(dt_lim, 0.02)
+        rot_lim = 8.0 + 1800.0 * max(dt_lim, 0.02)
+        plausible = disp <= disp_lim and drot <= rot_lim
+        pending_ok = False
+        if (plausible
+                and self._board_pending_tvec is not None
+                and self._board_pending_rotation is not None):
+            age_p = now - float(self._board_pending_t)
+            if 0.0 < age_p <= self.continuity_max_age_s:
+                dt_p = max(1e-3, float(self._board_pending_t)
+                           - float(self._board_last_t))
+                pvec = np.asarray(self._board_pending_tvec,
+                                  np.float64).reshape(3)
+                vel_pt = (pvec - last_t) / dt_p
+                try:
+                    dR = (np.asarray(self._board_pending_rotation,
+                                     np.float64)
+                          @ np.asarray(self._board_last_rotation,
+                                       np.float64).T)
+                    vel_pw = cv2.Rodrigues(dR)[0].reshape(3) / dt_p
+                except cv2.error:
+                    vel_pw = np.zeros(3)
+                exp_t, exp_R = self._predict_board_pose_from(
+                    pvec, self._board_pending_rotation,
+                    vel_pt, vel_pw, age_p)
+                e_t = float(np.linalg.norm(tvec - exp_t))
+                e_r = _axis_tilt_deg(rotation, exp_R)
+                prev_disp = float(np.linalg.norm(pvec - last_t))
+                prev_tilt = _axis_tilt_deg(self._board_pending_rotation,
+                                           self._board_last_rotation)
+                tol_p_t = max(20.0, 12.0 + 0.6 * prev_disp)
+                tol_p_r = max(12.0, 8.0 + 0.5 * prev_tilt)
+                pending_ok = e_t <= tol_p_t and e_r <= tol_p_r
+        if plausible and pending_ok:
+            self._remember_board_pose(rvec, tvec, rotation, now=now,
+                                      vel_weight=vel_weight)
+            return True
+        if plausible:
             self._board_pending_rvec = np.asarray(rvec, np.float64).copy()
             self._board_pending_tvec = tvec.copy()
             self._board_pending_rotation = np.asarray(rotation,
@@ -3204,23 +3499,56 @@ class MarkerToolLocalizer:
             self._board_pending_t = now
             self._board_pending_count = 1
             self._last_reason_extra = (
-                f"位姿跳变待确认：Δt={dt:.1f} mm，轴倾角Δ={dr:.1f}°"
+                f"位姿跳变待确认：Δt={disp:.1f} mm，轴倾角Δ={drot:.1f}°"
                 f"（1/2，roll 不参与门控）")
             return False
-        self._board_pending_count += 1
-        if self._board_pending_count < 2:
-            self._last_reason_extra = (
-                f"位姿跳变待确认：Δt={dt:.1f} mm，轴倾角Δ={dr:.1f}°"
-                f"（{self._board_pending_count}/2，roll 不参与门控）")
-            return False
-        self._remember_board_pose(rvec, tvec, rotation)
-        return True
+        self._board_pending_tvec = None
+        self._board_pending_rotation = None
+        self._board_pending_t = -1e9
+        self._board_pending_count = 0
+        self._last_reason_extra = (
+            f"位姿跳变过大：Δt={disp:.1f} mm，轴倾角Δ={drot:.1f}°"
+            f"（超过 {disp_lim:.0f}mm / {rot_lim:.0f}° 上限）")
+        return False
 
-    def _remember_board_pose(self, rvec, tvec, rotation) -> None:
+    def _remember_board_pose(self, rvec, tvec, rotation,
+                             now: float | None = None,
+                             vel_weight: float = 0.5) -> None:
+        now = time.monotonic() if now is None else float(now)
+        alpha = max(0.05, min(1.0, float(vel_weight)))
+        tvec = np.asarray(tvec, np.float64).reshape(3)
+        rotation = np.asarray(rotation, np.float64)
+        if (self._board_last_tvec is not None
+                and self._board_last_rotation is not None):
+            dt = now - float(self._board_last_t)
+            if 1e-3 <= dt <= 1.0:
+                vt = (tvec - np.asarray(self._board_last_tvec).reshape(3)) / dt
+                if np.isfinite(vt).all() and float(np.linalg.norm(vt)) <= 4000.0:
+                    if float(np.linalg.norm(self._board_vel_t)) <= 1e-9:
+                        self._board_vel_t = vt * max(alpha, 0.5)
+                    else:
+                        self._board_vel_t = (alpha * vt
+                                             + (1.0 - alpha) * self._board_vel_t)
+                try:
+                    dR = rotation @ np.asarray(
+                        self._board_last_rotation, np.float64).T
+                    vw = cv2.Rodrigues(dR)[0].reshape(3) / dt
+                except cv2.error:
+                    vw = np.zeros(3)
+                if (np.isfinite(vw).all()
+                        and float(np.linalg.norm(vw)) <= 40.0):
+                    if float(np.linalg.norm(self._board_vel_w)) <= 1e-9:
+                        self._board_vel_w = vw * max(alpha, 0.5)
+                    else:
+                        self._board_vel_w = (alpha * vw
+                                             + (1.0 - alpha) * self._board_vel_w)
+            elif dt > 1.0:
+                self._board_vel_t = np.zeros(3, np.float64)
+                self._board_vel_w = np.zeros(3, np.float64)
         self._board_last_rvec = np.asarray(rvec, np.float64).reshape(3, 1).copy()
-        self._board_last_tvec = np.asarray(tvec, np.float64).reshape(3).copy()
-        self._board_last_rotation = np.asarray(rotation, np.float64).copy()
-        self._board_last_t = time.monotonic()
+        self._board_last_tvec = tvec.copy()
+        self._board_last_rotation = rotation.copy()
+        self._board_last_t = now
         self._board_pending_rvec = None
         self._board_pending_tvec = None
         self._board_pending_rotation = None
