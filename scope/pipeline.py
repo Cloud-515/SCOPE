@@ -70,8 +70,11 @@ class MonoCapture:
         self._cap = cap
         self.mono = True
 
-    def read(self):
-        ok, frame = self._cap.read()
+    def read(self, timeout: float | None = None):
+        if timeout is not None and getattr(self._cap, "is_hik", False):
+            ok, frame = self._cap.read(timeout=timeout)
+        else:
+            ok, frame = self._cap.read()
         if ok and frame is not None and getattr(frame, "ndim", 0) == 3:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
@@ -356,6 +359,12 @@ class ScopePipeline:
                 self.ref_frame_index = 0
         self.tracker = SceneTracker(self.ref_frame, **ctor_kwargs(
             SceneTracker.__init__, {"scale": cfg.scale, **cfg.tracking}))
+        # 预热跟踪器首次调用的 LK / 角点检测 / ORB 直配路径，避免开跑后
+        # 第 1~2 帧出现 70~300ms 的一次性卡顿（每次构建只做一次）。
+        try:
+            self.tracker.warmup()
+        except Exception:                             # noqa: BLE001
+            pass
 
         # ---- 标记定位（可选）：每路相机独立，默认关闭 ----
         # 标记必须在原始帧上检测；尖端再按 H_board @ frame_to_ref 映射到矫正图。
@@ -363,7 +372,9 @@ class ScopePipeline:
         self._marker_loc = None
         self._marker_tip_rect = None
         self._marker_axis_rect = None
+        self._marker_diag: dict = {}
         self._marker_fail_logged = False
+        self._marker_step_since: dict[str, float] = {}
         marker_cfg = dict(cfg.marker or {})
         if (marker_cfg and
                 bool(marker_cfg.get("enable", marker_cfg.get("enabled", False))) and
@@ -482,6 +493,34 @@ class ScopePipeline:
         self._weld_ref_frames: deque = deque(maxlen=max(8, self.weld.warmup_frames))
         self._weld_ref_tick = 0
 
+    def reopen_capture(self) -> str:
+        """释放并重新打开采集设备（实时相机断流/掉线后的恢复）。
+
+        只替换 ``self.cap``；参考帧、跟踪器、检测器状态保持不变，下一帧
+        到来后流水线可继续处理。失败时抛出异常，由调用方决定是否重试。
+        """
+        old = self.cap
+        if old is not None:
+            try:
+                old.release()
+            except Exception:                         # noqa: BLE001
+                pass
+        src = self.cfg.effective_source()
+        cap = _open_capture(src, self.cfg.camera_settings)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:                         # noqa: BLE001
+                pass
+            raise RuntimeError(f"无法重新打开视频源 {src!r}")
+        status = _apply_capture_settings(cap, self.cfg.camera_settings)
+        if self.mono:
+            cap = MonoCapture(cap)
+            status["mono"] = True
+        self.cap = cap
+        self.camera_status = status
+        return f"{status.get('source') or src} 已重新连接"
+
     # ------------------------------------------------------------ 显示开关
     def set_display(self, **flags) -> None:
         """运行期切换叠加层（界面用；只改标志位，下一帧生效）。"""
@@ -542,6 +581,14 @@ class ScopePipeline:
         self._active_prev = set()
         self._weld_ref_frames.clear()
         self._weld_ref_tick = 0
+        self._marker_step_since.clear()
+        self._marker_loc = None
+        self._marker_tip_rect = None
+        self._marker_axis_rect = None
+        if self.marker is not None:
+            reset_marker = getattr(self.marker, "reset", None)
+            if callable(reset_marker):
+                reset_marker()
 
     # ------------------------------------------------------------------ 工具
     def _weld_keep_ref(self, rect_bgr: np.ndarray) -> None:
@@ -629,7 +676,15 @@ class ScopePipeline:
         apply_to = set(getattr(self.marker, "apply_to", set()) or set())
         only_active = bool((self.cfg.marker or {}).get("only_active", True))
         if only_active and apply_to:
+            # 工步完成/未激活时不跑昂贵的标记搜索（HUD 保留上一次定位结果），
+            # 避免实时画面被持续拖到几 fps。
             return bool(apply_to & set(active))
+        # 配方里只要启用了「电批批头定位」工步，本路相机就一直跑标记定位，
+        # 保证工步完成/换件后 HUD 与追溯里仍有批头位置。
+        assigned = getattr(self, "assigned_steps", set())
+        if any(p.enabled and p.detector == "marker_tip"
+               and p.id in assigned for p in getattr(self, "plan", []) or []):
+            return True
         return True
 
     def _update_marker(self, frame: np.ndarray, frame_to_ref,
@@ -638,19 +693,50 @@ class ScopePipeline:
         self._marker_loc = None
         self._marker_tip_rect = None
         self._marker_axis_rect = None
+        self._marker_diag = {"ran": False}
         if not self._marker_applies(active):
+            # 工步完成/未激活时不重算定位，也不能保留上一帧的 _marker_loc，
+            # 否则渲染会把标记框/批头十字悬空画在旧位置（随着工件移动越偏越远）。
             if self.vacuum is not None:
                 self.vacuum.set_marker(None)
             return
+        t0 = time.perf_counter()
         try:
             loc = self.marker.locate(frame, frame_idx=self._frames_seen)
         except Exception as exc:                      # noqa: BLE001
+            self._marker_diag = {"ran": True,
+                                 "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                 "error": str(exc)[:120]}
             if not self._marker_fail_logged:
                 print(f"  [marker] 定位异常：{exc}")
                 self._marker_fail_logged = True
             if self.vacuum is not None:
                 self.vacuum.set_marker(None)
             return
+        md = getattr(self.marker, "_diag", {}) or {}
+        self._marker_diag = {
+            "ran": True,
+            "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "ok": bool(loc.ok), "state": str(loc.state),
+            "holding": bool(getattr(loc, "holding", False)),
+            "ids": [int(v) for v in (loc.ids or ())],
+            "tip": ([round(float(v), 1) for v in loc.tip_px]
+                    if loc.tip_px is not None else None),
+            "lost_frames": int(getattr(loc, "lost_frames", 0) or 0),
+            "reason": str(loc.reason or "")[:100],
+            "roi": bool(md.get("roi")), "full": bool(md.get("full")),
+            "zoom": bool(md.get("zoom")),
+            "fallback": bool(md.get("fallback")),
+            "scale": md.get("scale"),
+            "box": getattr(self.marker, "_track_box", None) is not None,
+            "box_px": md.get("box_px"),
+            "edge": round(float(getattr(self.marker, "_last_edge", 0.0)
+                                or 0.0), 1),
+            "full_ms": md.get("full_ms"),
+            "refine_ms": md.get("refine_ms"),
+            "refine_n": md.get("refine_n"),
+            "tracks": len(getattr(self.marker, "_tracks", {}) or {}),
+        }
         self._marker_loc = loc
         # 吸尘只是“消费方”之一；电批/未来工步直接读 _marker_loc / _marker_tip_rect。
         consumes = "dust_coverage" in set(
@@ -857,7 +943,8 @@ class ScopePipeline:
             self._warmup += 1
 
         signals = self._build_signals(corner_states, edge_states, ring_states,
-                                      vac_cov, only_steps=self.assigned_steps)
+                                      vac_cov, only_steps=self.assigned_steps,
+                                      t=t)
         items = self._build_items(corner_states, edge_states, ring_states)
         for sid, sig in signals.items():
             sig["items"] = items.get(sid, {})
@@ -946,12 +1033,55 @@ class ScopePipeline:
         return {}
 
     def _build_signals(self, corner_states, edge_states, ring_states,
-                       vac_cov: float, only_steps=None) -> dict[str, dict]:
+                       vac_cov: float, only_steps=None,
+                       t: float = 0.0) -> dict[str, dict]:
         """把检测器输出归一化成每个工步的 progress/done/detail。"""
         out: dict[str, dict] = {}
         steps = [p for p in self.plan
                  if not only_steps or p.id in only_steps]
         for p in steps:
+            if p.detector == "marker_tip":
+                loc = self._marker_loc
+                usable = bool(loc is not None and loc.ok
+                              and loc.tip_px is not None)
+                params = p.params or {}
+                if usable and int(params.get("require_stable", 0) or 0):
+                    usable = bool(getattr(loc, "stable", False))
+                hold_s = max(0.0, float(params.get("hold_s", 0.3) or 0.0))
+                if usable:
+                    since = self._marker_step_since.get(p.id)
+                    if since is None:
+                        since = float(t)
+                        self._marker_step_since[p.id] = since
+                    elapsed = max(0.0, float(t) - since)
+                else:
+                    self._marker_step_since.pop(p.id, None)
+                    elapsed = 0.0
+                progress = (1.0 if hold_s <= 0.0
+                            else min(1.0, elapsed / hold_s))
+                if str(p.complete.mode) in ("threshold", "coverage", "ratio"):
+                    need = max(1e-6, float(p.complete.need))
+                else:
+                    need = 1.0
+                done = bool(usable and progress >= need)
+                if usable:
+                    tx, ty = (float(loc.tip_px[0]), float(loc.tip_px[1]))
+                    detail = f"批头 ({tx:.0f},{ty:.0f}) px · {loc.state}"
+                    if loc.ids:
+                        detail += " · 码 " + ",".join(
+                            str(v) for v in loc.ids)
+                    if getattr(loc, "stable", False):
+                        detail += " · 稳定"
+                    elif hold_s > 0 and not done:
+                        detail += f" · {elapsed:.1f}/{hold_s:g}s"
+                else:
+                    reason = ""
+                    if loc is not None and not loc.ok:
+                        reason = str(loc.reason or "")
+                    detail = ("未识别到批头" + (f" · {reason}" if reason else ""))
+                out[p.id] = {"progress": progress, "done": done,
+                             "detail": detail}
+                continue
             if p.detector == "corner_shim":
                 total = max(1, len(corner_states))
                 done_n = sum(1 for c in corner_states if getattr(c, "done", c.changed))
@@ -1078,8 +1208,16 @@ class ScopePipeline:
         return out
 
     def render(self, frame: np.ndarray, rect_bgr: np.ndarray, corner_states, edge_states,
-               ring_states, state: ProcessState, fps: float, extra: str = "") -> np.ndarray:
-        out = frame.copy()
+               ring_states, state: ProcessState, fps: float, extra: str = "",
+               *, copy: bool = True) -> np.ndarray:
+        # 画面叠加默认返回新数组；实时链路确认没有“原始帧”下游消费者时
+        # 可传 copy=False 直接在当帧画布上绘制，省掉 2448x2048 约 7ms 的复制。
+        if (copy or not getattr(frame, "flags", None)
+                or not frame.flags.writeable
+                or not frame.flags.c_contiguous):
+            out = frame.copy()
+        else:
+            out = frame
         if self.marker is not None and self._marker_loc is not None:
             try:
                 self.marker.draw(out, self._marker_loc)

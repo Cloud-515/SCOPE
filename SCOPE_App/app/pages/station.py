@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -28,6 +29,28 @@ from ..widgets.common import bgr_to_qimage, Card, hline
 from .base import PageBase
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,24}$")
+
+# 相机分辨率快捷预设：只负责回填宽高，具体生效仍走相机参数下发。
+RESOLUTION_PRESETS = (
+    (2448, 2048, "2448×2048（海康原生）"),
+    (1920, 1080, "1920×1080（1080p）"),
+    (1280, 720, "1280×720（720p）"),
+    (1024, 768, "1024×768"),
+    (640, 480, "640×480"),
+)
+CUSTOM_RES_LABEL = "自定义"
+
+# 相机帧率快捷预设：连续采集时下发到相机，触发模式由外部节奏决定。
+FPS_PRESETS = (
+    (80.0, "80 fps（海康最高）"),
+    (60.0, "60 fps"),
+    (30.0, "30 fps"),
+    (25.0, "25 fps"),
+    (20.0, "20 fps"),
+    (15.0, "15 fps"),
+    (10.0, "10 fps"),
+)
+CUSTOM_FPS_LABEL = "自定义"
 
 
 class StationPage(PageBase):
@@ -234,7 +257,7 @@ class StationPage(PageBase):
         self.cb_mono.addItem("彩色（现有方案）", False)
         self.cb_mono.addItem("黑白 / 灰度（实验）", True)
         self.cb_mono.setToolTip(
-            "黑白模式：采集后压成灰度，手部改用前景+亮度，贴纸走实验性灰度判据。\n"
+            "黑白模式：采集后压成灰度，手部改用前景+亮度，贴纸走实验性灰度判定。\n"
             "现有彩色方案不受影响；切换后需重新开始检测。")
         form.addRow("识别模式", self.cb_mono)
         self.cb_mono.currentIndexChanged.connect(self._mark_dirty)
@@ -304,12 +327,38 @@ class StationPage(PageBase):
         self.sp_gain_db.setDecimals(1)
         self.sp_gain_db.setSuffix(" dB")
         form.addRow("海康增益", self.sp_gain_db)
+        row_rgb = QWidget()
+        hrgb = QHBoxLayout(row_rgb)
+        hrgb.setContentsMargins(0, 0, 0, 0)
+        hrgb.setSpacing(4)
+        self.sp_color_r = QDoubleSpinBox()
+        self.sp_color_g = QDoubleSpinBox()
+        self.sp_color_b = QDoubleSpinBox()
+        for name, spin in (("R", self.sp_color_r), ("G", self.sp_color_g),
+                           ("B", self.sp_color_b)):
+            spin.setRange(0.25, 4.0)
+            spin.setDecimals(2)
+            spin.setSingleStep(0.05)
+            spin.setSuffix("×")
+            spin.setToolTip(
+                "软件 RGB 配色增益，1.00=不调整；用于校正白平衡偏色（仅海康相机生效）")
+            spin.valueChanged.connect(self._mark_dirty)
+            hrgb.addWidget(QLabel(name))
+            hrgb.addWidget(spin)
+        hrgb.addStretch(1)
+        form.addRow("RGB 配色", row_rgb)
         self.cb_trigger = QComboBox()
         self.cb_trigger.addItem("连续采集", "continuous")
         self.cb_trigger.addItem("软件触发", "software")
         self.cb_trigger.addItem("硬触发 Line0", "line0")
         form.addRow("触发方式", self.cb_trigger)
 
+        self.cb_res_preset = QComboBox()
+        self.cb_res_preset.setToolTip(
+            "常用分辨率快捷填充；手动修改宽/高后自动回到“自定义”。")
+        for w, h, label in RESOLUTION_PRESETS:
+            self.cb_res_preset.addItem(label, (w, h))
+        self.cb_res_preset.addItem(CUSTOM_RES_LABEL, None)
         self.sp_width = QSpinBox()
         self.sp_width.setRange(0, 8192)
         self.sp_height = QSpinBox()
@@ -317,19 +366,39 @@ class StationPage(PageBase):
         row_res = QWidget()
         hr = QHBoxLayout(row_res)
         hr.setContentsMargins(0, 0, 0, 0)
+        hr.addWidget(self.cb_res_preset)
         hr.addWidget(self.sp_width)
         hr.addWidget(QLabel("×"))
         hr.addWidget(self.sp_height)
         hr.addStretch(1)
         form.addRow("分辨率", row_res)
-        self.sp_width.valueChanged.connect(self._mark_dirty)
-        self.sp_height.valueChanged.connect(self._mark_dirty)
+        self.sp_width.valueChanged.connect(self._on_res_spin_changed)
+        self.sp_height.valueChanged.connect(self._on_res_spin_changed)
+        self.cb_res_preset.currentIndexChanged.connect(self._on_res_preset_changed)
+        self._sync_res_preset()
 
+        self.cb_fps_preset = QComboBox()
+        self.cb_fps_preset.setToolTip(
+            "常用帧率快捷填充；手动修改后自动回到“自定义”。\n"
+            "连续采集模式按所选帧率下发；软件/硬触发模式由外部触发节奏决定。\n"
+            "不确定相机支持哪一档时，选完后点「探测当前源」，实际与请求不一致会提示。")
+        for fps, label in FPS_PRESETS:
+            self.cb_fps_preset.addItem(label, fps)
+        self.cb_fps_preset.addItem(CUSTOM_FPS_LABEL, None)
         self.sp_fps = QDoubleSpinBox()
         self.sp_fps.setRange(0.0, 240.0)
         self.sp_fps.setDecimals(2)
-        form.addRow("帧率", self.sp_fps)
-        self.sp_fps.valueChanged.connect(self._mark_dirty)
+        self.sp_fps.setSuffix(" fps")
+        row_fps = QWidget()
+        hfps = QHBoxLayout(row_fps)
+        hfps.setContentsMargins(0, 0, 0, 0)
+        hfps.addWidget(self.cb_fps_preset)
+        hfps.addWidget(self.sp_fps)
+        hfps.addStretch(1)
+        form.addRow("帧率", row_fps)
+        self.sp_fps.valueChanged.connect(self._on_fps_spin_changed)
+        self.cb_fps_preset.currentIndexChanged.connect(self._on_fps_preset_changed)
+        self._sync_fps_preset()
 
         self.ck_lock_exp = QCheckBox("锁定曝光")
         self.sp_exposure = QDoubleSpinBox()
@@ -344,7 +413,10 @@ class StationPage(PageBase):
         form.addRow("曝光", row_exp)
         self.ck_lock_exp.toggled.connect(self._mark_dirty)
         self.sp_exposure.valueChanged.connect(self._mark_dirty)
-        self.ck_lock_wb = QCheckBox("锁定白平衡")
+        self.ck_lock_wb = QCheckBox("启动时校正白平衡")
+        self.ck_lock_wb.setToolTip(
+            "勾选：每次打开相机先自动做一次白平衡后保持（推荐）；"
+            "取消勾选：持续自动白平衡")
         form.addRow("白平衡", self.ck_lock_wb)
         self.ck_lock_wb.toggled.connect(self._mark_dirty)
 
@@ -359,13 +431,13 @@ class StationPage(PageBase):
         self.btn_ref_frame = QPushButton("抓取参考帧")
         self.btn_ref_frame.setProperty("role", "tool")
         self.btn_ref_frame.setToolTip(
-            "把当前相机画面存为这个视角的参考帧；tracker 和 ROI 都以它为准。")
+            "把当前相机画面存为这个视角的参考帧；跟踪模板和检测区域都以它为准。")
         self.btn_ref_frame.clicked.connect(self._capture_reference)
         hc.addWidget(self.btn_ref_frame)
-        self.btn_roi_redrawn = QPushButton("ROI 已重画")
+        self.btn_roi_redrawn = QPushButton("检测区域已重画")
         self.btn_roi_redrawn.setProperty("role", "tool")
         self.btn_roi_redrawn.setToolTip(
-            "确认已按本视角重画继承来的 ROI；清除预检里的“需重画”警告。")
+            "确认已按这个视角重画继承来的检测区域；清除预检里的“需重画”警告。")
         self.btn_roi_redrawn.setEnabled(False)
         self.btn_roi_redrawn.clicked.connect(self._mark_roi_redrawn)
         hc.addWidget(self.btn_roi_redrawn)
@@ -376,10 +448,16 @@ class StationPage(PageBase):
         ht.setContentsMargins(0, 0, 0, 0)
         self.btn_probe = QPushButton("探测当前源")
         self.btn_preview = QPushButton("抓一帧预览")
+        self.btn_live_preview = QPushButton("实时预览…")
+        self.btn_live_preview.setProperty("role", "tool")
+        self.btn_live_preview.setToolTip(
+            "打开海康相机实时预览，实时调整曝光/增益；主程序检测时需先停止")
         self.btn_probe.clicked.connect(self._probe_source)
         self.btn_preview.clicked.connect(self._grab_preview)
+        self.btn_live_preview.clicked.connect(self._open_live_preview)
         ht.addWidget(self.btn_probe)
         ht.addWidget(self.btn_preview)
+        ht.addWidget(self.btn_live_preview)
         ht.addStretch(1)
         form.addRow("测试", row_test)
 
@@ -390,7 +468,7 @@ class StationPage(PageBase):
         self.btn_marker.setProperty("role", "tool")
         self.btn_marker.setToolTip(
             "ArUco/AprilTag 工具定位：单标记或环绕 Board。默认关闭；\n"
-            "打开后只作为“工具在哪”的空间信息，不改每环外观判据。")
+            "打开后只作为“工具在哪”的空间信息，不改每环外观判定。")
         self.btn_marker.clicked.connect(self._open_marker_dialog)
         self.lbl_marker = QLabel("未配置")
         self.lbl_marker.setProperty("role", "dim")
@@ -405,17 +483,16 @@ class StationPage(PageBase):
         self.preview.setStyleSheet(
             f"background:{theme.BG};border:1px solid {theme.LINE};color:{theme.DIM};")
         form.addRow("", self.preview)
-        note = QLabel("探测/预览会占用相机；如果主程序正在检测同一个相机，请先停止。"
+        note = QLabel("探测/预览/实时预览会占用相机；如果主程序正在检测同一个相机，请先停止。"
                       "多路 USB 相机建议 DirectShow + MJPG，并把相机分散到不同 USB 控制器。\n"
                       "海康工业相机走 MVS SDK：先扫描并选择序列号；曝光单位 µs，"
                       "触发方式默认连续采集。\n"
-                      "每个视角必须在标定文件里有同名视图；ROI 可以各画各的，组名保持一致。")
+                      "每个视角必须在标定文件里有同名视图；检测区域可以各画各的，组名保持一致。")
         note.setWordWrap(True)
         note.setProperty("role", "dim")
         form.addRow("", note)
-        for widget in (self.sp_device, self.sp_width, self.sp_height, self.sp_fps,
-                       self.sp_exposure, self.sp_exposure_us, self.sp_gain_db,
-                       self.sp_buffer):
+        for widget in (self.sp_device, self.sp_exposure,
+                       self.sp_exposure_us, self.sp_gain_db, self.sp_buffer):
             widget.valueChanged.connect(self._mark_dirty)
         for widget in (self.ed_cam_id, self.ed_cam_name, self.cb_backend,
                        self.cb_fourcc):
@@ -484,8 +561,8 @@ class StationPage(PageBase):
         self.binding_info.setWordWrap(True)
         self.binding_info.setStyleSheet(f"color:{theme.DIM};")
         form.addRow("校验", self.binding_info)
-        note = QLabel("标定决定 ROI 坐标；配方决定工步、阈值与顺序。"
-                      "更换标定等于换一套 ROI，保存后需重新开始检测。")
+        note = QLabel("标定决定检测区域坐标；配方决定工步、阈值与顺序。"
+                      "更换标定等于换一套检测区域，保存后需重新开始检测。")
         note.setWordWrap(True)
         note.setProperty("role", "dim")
         form.addRow("", note)
@@ -717,6 +794,67 @@ class StationPage(PageBase):
             self._loading = False
         self._mark_dirty()
 
+    def _sync_res_preset(self) -> None:
+        """按当前宽高选中对应预设；没有匹配项时显示“自定义”。"""
+        size = (int(self.sp_width.value()), int(self.sp_height.value()))
+        idx = self.cb_res_preset.count() - 1
+        for i in range(self.cb_res_preset.count() - 1):
+            data = self.cb_res_preset.itemData(i)
+            if data is not None and tuple(data) == size:
+                idx = i
+                break
+        if self.cb_res_preset.currentIndex() != idx:
+            self.cb_res_preset.blockSignals(True)
+            self.cb_res_preset.setCurrentIndex(idx)
+            self.cb_res_preset.blockSignals(False)
+
+    def _on_res_preset_changed(self, idx: int) -> None:
+        data = self.cb_res_preset.itemData(idx)
+        if data is None:
+            return
+        w, h = int(data[0]), int(data[1])
+        if (self.sp_width.value(), self.sp_height.value()) == (w, h):
+            return
+        for spin, value in ((self.sp_width, w), (self.sp_height, h)):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        self._mark_dirty()
+
+    def _on_res_spin_changed(self, *_args) -> None:
+        self._sync_res_preset()
+        self._mark_dirty()
+
+    def _sync_fps_preset(self) -> None:
+        """按当前帧率选中对应预设；没有匹配项时显示“自定义”。"""
+        cur = float(self.sp_fps.value())
+        idx = self.cb_fps_preset.count() - 1
+        for i in range(self.cb_fps_preset.count() - 1):
+            data = self.cb_fps_preset.itemData(i)
+            if data is not None and abs(cur - float(data)) < 1e-6:
+                idx = i
+                break
+        if self.cb_fps_preset.currentIndex() != idx:
+            self.cb_fps_preset.blockSignals(True)
+            self.cb_fps_preset.setCurrentIndex(idx)
+            self.cb_fps_preset.blockSignals(False)
+
+    def _on_fps_preset_changed(self, idx: int) -> None:
+        data = self.cb_fps_preset.itemData(idx)
+        if data is None:
+            return
+        value = float(data)
+        if abs(float(self.sp_fps.value()) - value) < 1e-6:
+            return
+        self.sp_fps.blockSignals(True)
+        self.sp_fps.setValue(value)
+        self.sp_fps.blockSignals(False)
+        self._mark_dirty()
+
+    def _on_fps_spin_changed(self, *_args) -> None:
+        self._sync_fps_preset()
+        self._mark_dirty()
+
     def _load_camera_form(self, cam) -> None:
         idx = self.cb_source.findData(str(cam.source))
         self.cb_source.setCurrentIndex(max(0, idx))
@@ -741,7 +879,9 @@ class StationPage(PageBase):
         self.ed_rtsp.setText(str(cam.rtsp))
         self.sp_width.setValue(int(cam.width))
         self.sp_height.setValue(int(cam.height))
+        self._sync_res_preset()
         self.sp_fps.setValue(float(cam.fps))
+        self._sync_fps_preset()
         self.ck_lock_exp.setChecked(bool(cam.lock_exposure))
         self.sp_exposure.setValue(float(cam.exposure))
         self.ck_lock_wb.setChecked(bool(cam.lock_white_balance))
@@ -758,6 +898,9 @@ class StationPage(PageBase):
         self.cb_hik_dev.blockSignals(False)
         self.sp_exposure_us.setValue(float(getattr(cam, "exposure_us", 8000.0) or 0.0))
         self.sp_gain_db.setValue(float(getattr(cam, "gain_db", 0.0) or 0.0))
+        self.sp_color_r.setValue(float(getattr(cam, "color_r_gain", 1.0) or 1.0))
+        self.sp_color_g.setValue(float(getattr(cam, "color_g_gain", 1.0) or 1.0))
+        self.sp_color_b.setValue(float(getattr(cam, "color_b_gain", 1.0) or 1.0))
         tid = self.cb_trigger.findData(
             str(getattr(cam, "trigger_mode", "continuous") or "continuous"))
         self.cb_trigger.setCurrentIndex(max(0, tid))
@@ -822,6 +965,9 @@ class StationPage(PageBase):
         cam.hik_serial = str(self.cb_hik_dev.currentData() or "").strip()
         cam.exposure_us = float(self.sp_exposure_us.value())
         cam.gain_db = float(self.sp_gain_db.value())
+        cam.color_r_gain = float(self.sp_color_r.value())
+        cam.color_g_gain = float(self.sp_color_g.value())
+        cam.color_b_gain = float(self.sp_color_b.value())
         cam.trigger_mode = str(self.cb_trigger.currentData() or "continuous")
         return cam
 
@@ -912,14 +1058,14 @@ class StationPage(PageBase):
             copied = [g for g in view.groups if getattr(g, "copied_from", "")]
             if copied:
                 sources = sorted({g.copied_from for g in copied})
-                text += (f"\n{len(copied)} 组 ROI 继承自 {'、'.join(sources)}，"
-                         f"需按本视角重画；确认后点「ROI 已重画」")
+                text += (f"\n{len(copied)} 组检测区域继承自 {'、'.join(sources)}，"
+                         f"需按本视角重画；确认后点「检测区域已重画」")
                 if btn is not None:
                     btn.setEnabled(True)
             self.lb_calib_view.setText(text)
 
     def _mark_roi_redrawn(self) -> None:
-        """显式确认：当前视角的 ROI 已按本相机重画，清除继承标记。"""
+        """显式确认：当前视角的检测区域已按本相机重画，清除继承标记。"""
         st = self._collect()
         if st is None or not (0 <= self._cam_idx < len(self._cameras)):
             return
@@ -928,17 +1074,17 @@ class StationPage(PageBase):
         cal = self.store.load_calibration(calib_id) if calib_id else None
         view = cal.view(cam.id) if cal is not None else None
         if view is None:
-            QMessageBox.warning(self, "ROI 已重画",
+            QMessageBox.warning(self, "检测区域已重画",
                                 f"标定 {calib_id} 里没有视角 {cam.id}。")
             return
         copied = [g for g in view.groups if getattr(g, "copied_from", "")]
         if not copied:
-            QMessageBox.information(self, "ROI 已重画",
-                                    "当前视角没有继承来的 ROI。")
+            QMessageBox.information(self, "检测区域已重画",
+                                    "当前视角没有继承来的检测区域。")
             return
         if QMessageBox.question(
-                self, "ROI 已重画",
-                f"把视角 {cam.id} 的 {len(copied)} 组 ROI 标记为已按本视角重画？\n"
+                self, "检测区域已重画",
+                f"把视角 {cam.id} 的 {len(copied)} 组检测区域标记为已按本视角重画？\n"
                 "预检里的“继承自…需重画”警告会清除。",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
@@ -948,10 +1094,10 @@ class StationPage(PageBase):
         try:
             self.store.save_calibration(cal)
         except OSError as exc:
-            QMessageBox.critical(self, "ROI 已重画", f"写入失败：{exc}")
+            QMessageBox.critical(self, "检测区域已重画", f"写入失败：{exc}")
             return
         self._update_calib_view_label()
-        self.status.setText(f"已标记视角 {cam.id} 的 ROI 为已重画")
+        self.status.setText(f"已标记视角 {cam.id} 的检测区域为已重画")
 
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.tabs, self.btn_save, self.btn_apply):
@@ -987,7 +1133,7 @@ class StationPage(PageBase):
         st.policy.stop_line_on_ng = bool(self.ck_stop_line.isChecked())
         return st
 
-    def _save(self, apply: bool = False) -> bool:
+    def _save(self, apply: bool = False, *, quiet_warnings: bool = False) -> bool:
         st = self._collect()
         if st is None:
             return False
@@ -1004,7 +1150,7 @@ class StationPage(PageBase):
                                 "\n".join(str(i) for i in errors[:10]))
             return False
         warns = [i for i in issues if i.level != "error"]
-        if warns:
+        if warns and not quiet_warnings:
             text = ("配置还有提示项，保存前请复核：\n\n"
                     + "\n".join(str(i) for i in warns[:8]))
             if len(warns) > 8:
@@ -1209,7 +1355,10 @@ class StationPage(PageBase):
         self.btn_hik_scan.setEnabled(is_hik and not self.jobs.busy)
         self.sp_exposure_us.setEnabled(is_hik)
         self.sp_gain_db.setEnabled(is_hik)
+        for spin in (self.sp_color_r, self.sp_color_g, self.sp_color_b):
+            spin.setEnabled(is_hik)
         self.cb_trigger.setEnabled(is_hik)
+        self.btn_live_preview.setEnabled(is_hik)
         self.sp_exposure.setEnabled(not is_hik)
         self.cb_backend.setEnabled(not is_hik)
         self.cb_fourcc.setEnabled(not is_hik)
@@ -1282,6 +1431,64 @@ class StationPage(PageBase):
         is_cam = src in ("device", "rtsp")
         self.jobs.start("preview", lambda _ctx: grab_frame(source, is_cam))
 
+    def _open_live_preview(self) -> None:
+        st = self._collect()
+        if st is None or not (0 <= self._cam_idx < len(self._cameras)):
+            return
+        cam = self._cameras[self._cam_idx]
+        if self.jobs.busy:
+            self.status.setText("已有探测任务在跑")
+            return
+        if str(cam.source) != "hik":
+            QMessageBox.information(
+                self, "实时预览",
+                "实时预览目前只支持海康工业相机；其他视频源请用「抓一帧预览」。")
+            return
+        if not str(getattr(cam, "hik_serial", "") or "").strip():
+            QMessageBox.warning(self, "实时预览", "请先扫描海康相机并选择序列号。")
+            return
+        from ..dialogs.camera_preview import CameraPreviewDialog
+        label = f"{cam.id} · {cam.name}" if getattr(cam, "name", "") else cam.id
+        dlg = CameraPreviewDialog(asdict(cam), camera_label=label, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        vals = dlg.values() or {}
+        if not vals:
+            return
+        cam.exposure_us = float(vals.get("exposure_us", cam.exposure_us))
+        cam.gain_db = float(vals.get("gain_db", cam.gain_db))
+        cam.lock_exposure = bool(vals.get("lock_exposure", True))
+        cam.color_r_gain = float(vals.get("color_r_gain", cam.color_r_gain))
+        cam.color_g_gain = float(vals.get("color_g_gain", cam.color_g_gain))
+        cam.color_b_gain = float(vals.get("color_b_gain", cam.color_b_gain))
+        if "fps" in vals:
+            cam.fps = float(vals["fps"])
+        self._loading = True
+        try:
+            self.sp_exposure_us.setValue(cam.exposure_us)
+            self.sp_gain_db.setValue(cam.gain_db)
+            self.ck_lock_exp.setChecked(cam.lock_exposure)
+            self.sp_color_r.setValue(cam.color_r_gain)
+            self.sp_color_g.setValue(cam.color_g_gain)
+            self.sp_color_b.setValue(cam.color_b_gain)
+            if "fps" in vals:
+                self.sp_fps.setValue(cam.fps)
+                self._sync_fps_preset()
+        finally:
+            self._loading = False
+        self._mark_dirty()
+        saved = self._save(apply=False, quiet_warnings=True)
+        if saved:
+            self.status.setText(
+                f"已应用并保存预览参数：曝光 {cam.exposure_us:g} µs，"
+                f"增益 {cam.gain_db:g} dB，"
+                f"RGB {cam.color_r_gain:.2f}/{cam.color_g_gain:.2f}/"
+                f"{cam.color_b_gain:.2f}")
+        else:
+            self.status.setText(
+                f"预览参数已写入表单但保存失败：曝光 {cam.exposure_us:g} µs，"
+                f"增益 {cam.gain_db:g} dB（请检查配置错误）")
+
     def _capture_reference(self) -> None:
         """抓当前相机的一帧，存为该视角的参考帧图片。"""
         st = self._collect()
@@ -1340,7 +1547,7 @@ class StationPage(PageBase):
         image = bgr_to_qimage(frame)
         pix = image.scaled(self.preview.width() - 4, self.preview.height() - 4,
                            Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.preview.setPixmap(pix)
+        self.preview.setPixmap(QPixmap.fromImage(pix))
         self.status.setText(
             f"已保存视角 {cam.id} 参考帧：{path}（{frame.shape[1]}×{frame.shape[0]}）")
 
@@ -1399,7 +1606,7 @@ class StationPage(PageBase):
             image = bgr_to_qimage(result)
             pix = image.scaled(self.preview.width() - 4, self.preview.height() - 4,
                                Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.preview.setPixmap(pix)
+            self.preview.setPixmap(QPixmap.fromImage(pix))
             self.status.setText(f"预览 {image.width()}×{image.height()}")
         elif name == "ref":
             self.btn_ref_frame.setEnabled(True)

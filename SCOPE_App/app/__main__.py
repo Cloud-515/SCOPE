@@ -80,7 +80,7 @@ def main(argv=None) -> int:
         for path in created:
             print("   ", path)
         if not (config_dir / "roi.json").is_file():
-            print("警告：默认配置的标定没有 ROI，检测无法运行。")
+            print("警告：默认配置的标定没有检测区域，检测无法运行。")
             print("      请用 SCOPE_HOME 指向已有工作区，或先在配置台完成标定。")
 
     app_cfg = store.load_app()

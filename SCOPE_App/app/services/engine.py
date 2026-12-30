@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -267,6 +268,9 @@ def _camera_settings(cam) -> dict:
         "hik_serial": str(getattr(cam, "hik_serial", "") or ""),
         "exposure_us": float(getattr(cam, "exposure_us", 8000.0) or 0.0),
         "gain_db": float(getattr(cam, "gain_db", 0.0) or 0.0),
+        "color_r_gain": float(getattr(cam, "color_r_gain", 1.0) or 1.0),
+        "color_g_gain": float(getattr(cam, "color_g_gain", 1.0) or 1.0),
+        "color_b_gain": float(getattr(cam, "color_b_gain", 1.0) or 1.0),
         "trigger_mode": str(getattr(cam, "trigger_mode", "continuous") or "continuous"),
     }
 
@@ -314,7 +318,7 @@ class EnginePipeline:
             if cv is None:
                 raise SystemExit(
                     f"相机 {vid} 在标定 {calib.id} 里没有对应视角；"
-                    f"请在标定中新增 views[{vid}] 并画好 ROI")
+                    f"请在标定中为相机 {vid} 画好检测区域")
             steps = set(assigned.get(vid, set()))
             detectors = {p.detector for p in plan if p.id in steps}
             src = cam.resolved_source()
@@ -365,7 +369,7 @@ class EnginePipeline:
             try:
                 pipe = ScopePipeline(cfg)
             except ValueError as exc:
-                raise SystemExit(f"视角 {vid} 的 ROI 配置无效：{exc}") from exc
+                raise SystemExit(f"相机 {vid} 的检测区域配置无效：{exc}") from exc
             self.cfgs[vid] = cfg
             self.views[vid] = EngineView(
                 id=vid, name=str(cam.name or vid), camera=cam,
@@ -398,9 +402,18 @@ class EnginePipeline:
             if not v.is_live:
                 v.pipe.cap.set(cv2.CAP_PROP_POS_FRAMES, index)
 
-    def read(self, view_id: str | None = None) -> tuple[bool, object]:
+    def read(self, view_id: str | None = None,
+             timeout: float | None = None) -> tuple[bool, object]:
         v = self.views[view_id] if view_id else self.primary
-        return v.pipe.cap.read()
+        cap = v.pipe.cap
+        if timeout is not None and getattr(cap, "is_hik", False):
+            return cap.read(timeout=timeout)
+        return cap.read()
+
+    def reopen_view(self, view_id: str | None = None) -> str:
+        """实时相机断流/掉线后释放旧设备并重新打开，返回结果说明。"""
+        v = self.views[view_id] if view_id else self.primary
+        return v.pipe.reopen_capture()
 
     def track(self, frame, view_id: str | None = None):
         v = self.views[view_id] if view_id else self.primary
@@ -425,7 +438,7 @@ class EnginePipeline:
 
     def render(self, frame, detected, fps: float = 0.0, extra: str = "",
                state=None, view_id: str | None = None,
-               draw_panel: bool = True) -> np.ndarray:
+               draw_panel: bool = True, copy: bool = True) -> np.ndarray:
         v = self.views[view_id] if view_id else self.primary
         if getattr(v.pipe, "mono", False):
             extra = (extra + " · 黑白").strip(" ·")
@@ -433,7 +446,7 @@ class EnginePipeline:
             detected["state"] if state is None else state)
         return v.pipe.render(frame, detected["rect"], detected["corners"],
                              detected["edges"], detected["rings"],
-                             panel_state, fps, extra)
+                             panel_state, fps, extra, copy=copy)
 
     def reset_cycle(self, view_id: str | None = None) -> None:
         views = [self.views[view_id]] if view_id else list(self.views.values())
@@ -478,7 +491,9 @@ class DetectEngine(QThread):
         self._stop = False
         self._pause = False
         self.loop = False
-        self._skip_render_when_busy = True
+        # 不再因界面未取走上一帧而复用旧画布：宁可多花 ~6ms 渲染，也保证
+        # 每次交给界面/录像的画布与状态都是同一帧（图码框不会滞后）。
+        self._skip_render_when_busy = False
         live_cfg = (self.app_cfg.get("live") or {})
         overlay = (live_cfg.get("overlay") or {})
         self._display = {"zones": bool(overlay.get("zones", True)),
@@ -499,6 +514,8 @@ class DetectEngine(QThread):
         self._start_wait_since: float | None = None
         self._start_wait_alarmed = False
         self._view_lost_since: float | None = None
+        # ---- 实时取流看门狗：断流自动重启取流/重开相机（不结束本次检测） ----
+        self._live_rec: dict[str, dict] = {}
         # ---- 逐件录像（旁路，一帧都不参与判定） ----
         self._clip_cfg = ClipConfig.from_dict(out_cfg.get("clip") or {})
         self._clip_root = Path(clip_root) if clip_root else None
@@ -514,6 +531,35 @@ class DetectEngine(QThread):
         self._clip_keep = True
         self._cycle_index = 0
         self._fps_est = 15.0
+        # ---- 运行期完整诊断录像 + 逐帧日志（旁路，不影响判定） ----
+        diag_cfg = dict(out_cfg.get("diag") or {})
+        self._diag_enabled = bool(diag_cfg.get("enabled", False))
+        self._diag_fps = max(1.0, float(diag_cfg.get("fps", 30.0) or 30.0))
+        self._diag_cfg = ClipConfig(
+            enabled=True, policy="all",
+            scale=float(diag_cfg.get("scale", 0.5) or 0.5),
+            fps=self._diag_fps,
+            codec=str(diag_cfg.get("codec", "auto") or "auto"),
+            crf=int(diag_cfg.get("crf", 24) or 24),
+            preset=str(diag_cfg.get("preset", "veryfast") or "veryfast"),
+            threads=int(diag_cfg.get("threads", 2) or 2),
+            post_roll_s=0.0,
+            max_clip_s=float(diag_cfg.get("max_s", 900.0) or 900.0),
+            max_clip_mb=float(diag_cfg.get("max_mb", 2000.0) or 2000.0),
+            queue_size=int(diag_cfg.get("queue_size", 60) or 60),
+            view="canvas",
+            min_free_gb=float(diag_cfg.get("min_free_gb", 2.0) or 2.0))
+        self._diag_rec: ClipRecorder | None = None
+        self._diag_token = ""
+        self._diag_fh = None
+        self._diag_log_path: Path | None = None
+        self._diag_video_path: Path | None = None
+        self._diag_t0: float | None = None
+        self._diag_seq_prev: int | None = None
+        self._diag_loop_prev: float | None = None
+        self._diag_stats: dict = {}
+        self._diag_events: list = []
+        self._canvas_frame_no = -1
         # ---- 分件：人工 / HTTP 外触发 / 空场自动 / 流向自动 ----
         self._cycle_cfg = CycleConfig.from_dict(self.app_cfg.get("cycle") or {})
         cams = station.enabled_cameras() or [station.camera]
@@ -1123,7 +1169,108 @@ class DetectEngine(QThread):
             if v is not None else 0,
         }
 
+    # ------------------------------------------------------------ 实时取流看门狗
+    def _reset_live_rec(self, pipe: EnginePipeline) -> None:
+        self._live_rec = {}
+        for vid, view in pipe.views.items():
+            if view.is_live:
+                self._live_rec[vid] = {
+                    "fail_since": None, "stage": 0, "stage_t": 0.0,
+                    "last_log": 0.0}
+
+    def _live_read_timeout(self, view) -> float | None:
+        """海康连续采集按短超时读帧，便于及时发现断流；触发模式不设超时。"""
+        if not view.is_live:
+            return None
+        cap = view.pipe.cap
+        if not getattr(cap, "is_hik", False):
+            return None
+        trig = str((view.pipe.cfg.camera_settings or {}).get("trigger_mode")
+                   or "continuous").lower()
+        if trig != "continuous":
+            return None          # 硬触发/软触发空等是正常的，不能当断流
+        return 0.25
+
+    def _note_live_frame(self, pipe: EnginePipeline, vid: str,
+                         now: float) -> None:
+        view = pipe.views.get(vid)
+        if view is not None and view.failed:
+            view.failed = ""
+        st = self._live_rec.get(vid)
+        if st is None or st.get("fail_since") is None:
+            return
+        dur = max(0.0, now - float(st["fail_since"]))
+        self.logLine.emit(f"相机 {vid} 画面已恢复（中断 {dur:.1f}s）")
+        st["fail_since"] = None
+        st["stage"] = 0
+        st["stage_t"] = 0.0
+        st["last_log"] = 0.0
+
+    def _handle_live_failure(self, pipe: EnginePipeline, vid: str,
+                             now: float) -> None:
+        """实时相机没有新帧：等 1s 后重启取流，再 2s 无画面则整机重开。"""
+        view = pipe.views.get(vid)
+        if view is None or not view.is_live:
+            return
+        st = self._live_rec.setdefault(
+            vid, {"fail_since": None, "stage": 0, "stage_t": 0.0,
+                  "last_log": 0.0})
+        if st.get("fail_since") is None:
+            st["fail_since"] = now
+            st["stage"] = 0
+            st["stage_t"] = now
+            st["last_log"] = 0.0
+        elapsed = now - float(st["fail_since"])
+        restart_after = max(0.8, float(self._stale_after_s or 1.0))
+        reopen_after = 2.0
+        cap = view.pipe.cap
+        # 阶段 1：先只重启取流（不重开设备），大多数瞬断可直接恢复
+        if st["stage"] == 0 and elapsed >= restart_after:
+            st["stage"] = 1
+            st["stage_t"] = now
+            if getattr(cap, "is_hik", False) and hasattr(cap, "restart_stream"):
+                try:
+                    cap.restart_stream()
+                    self.logLine.emit(
+                        f"相机 {vid} 取流中断 {elapsed:.1f}s，已重启取流，"
+                        "等待画面…")
+                except Exception as exc:              # noqa: BLE001
+                    self.logLine.emit(f"相机 {vid} 重启取流失败：{exc}")
+            else:
+                self.logLine.emit(
+                    f"相机 {vid} 取流中断 {elapsed:.1f}s，正在重新打开相机…")
+                # 非海康源跳过重启，下一次检查直接进入重开阶段
+                st["stage_t"] = now - reopen_after
+            return
+        # 阶段 2：重启取流后仍无画面，整机关闭并按最新配置重新打开；
+        # 相机掉线/被占用时打不开很常见，每 2s 重试，提示最多 10s 一条
+        if st["stage"] >= 1 and now - float(st["stage_t"]) >= reopen_after:
+            st["stage"] = 2
+            st["stage_t"] = now
+            try:
+                msg = pipe.reopen_view(vid)
+                self.logLine.emit(
+                    f"相机 {vid} 重启取流未恢复，已重新打开（{msg}），"
+                    "等待画面…")
+            except Exception as exc:                  # noqa: BLE001
+                if now - float(st["last_log"]) >= 10.0:
+                    st["last_log"] = now
+                    self.logLine.emit(
+                        f"相机 {vid} 重新打开失败：{exc}；仍在重试…")
+
     # ------------------------------------------------------------ 主循环
+    def _render_needs_copy(self) -> bool:
+        """逐件录像要原始帧（view=raw）时渲染必须复制，其余情况可原地叠加。
+
+        2448x2048 整帧复制实测约 7ms，是稳态渲染耗时的主要部分；只有
+        raw 录像会在一帧画完后继续消费未叠加的原始帧，才需要保留复制。
+        """
+        try:
+            return bool(self._clip_cfg.enabled
+                        and str(self._clip_cfg.view).lower() == "raw")
+        except Exception:                             # noqa: BLE001
+            return True
+
     def run(self) -> None:                                  # noqa: C901
         try:
             self._run_loop()
@@ -1151,6 +1298,7 @@ class DetectEngine(QThread):
             return
         self.pipe = pipe
         self._run_pipe = pipe
+        self._reset_live_rec(pipe)
         self._run_view_pool = None
         self._run_frames = 0
         self._run_t0 = time.perf_counter()
@@ -1199,6 +1347,8 @@ class DetectEngine(QThread):
         else:
             self._set_evidence(True, pipe)
 
+        self._canvas_frame_no = -1
+        self._open_diag(pipe)
         stride = max(1, int(self.recipe.runtime.stride))
         start = pipe.start_index()
         idx = start
@@ -1261,25 +1411,47 @@ class DetectEngine(QThread):
                     "kind": "next_cycle", "text": "已结束本件，开始下一件"})
                 continue
             # 顺序读：逐帧 cap.set(POS_FRAMES) 会每帧重新搜索关键帧，实测拖慢到 1/6
+            loop_t0 = time.perf_counter()
             multi_view = len(pipe.views) > 1
             frames: dict = {}
             if multi_view:
                 for vid in pipe.views:
-                    okv, fv = pipe.read(vid)
-                    if okv:
+                    view = pipe.views[vid]
+                    okv, fv = pipe.read(
+                        vid, timeout=self._live_read_timeout(view))
+                    if okv and fv is not None:
                         frames[vid] = fv
-                    else:
-                        v = pipe.views[vid]
-                        if not v.failed:
-                            v.failed = "读取失败"
-                            self.logLine.emit(f"视角 {vid} 读取失败，已按失效处理")
+                        self._note_live_frame(pipe, vid, time.monotonic())
+                    elif view.is_live:
+                        self._handle_live_failure(pipe, vid, time.monotonic())
+                        if not view.failed:
+                            view.failed = "无信号"
+                    elif not view.failed:
+                        view.failed = "读取失败"
+                        self.logLine.emit(f"视角 {vid} 读取失败，已按失效处理")
                 frame = frames.get(pipe.primary_id)
                 ok = frame is not None
             else:
-                ok, frame = pipe.read()
+                view = pipe.primary
+                ok, frame = pipe.read(timeout=self._live_read_timeout(view))
+                if ok and frame is not None:
+                    self._note_live_frame(pipe, pipe.primary_id,
+                                          time.monotonic())
+                elif view.is_live:
+                    self._handle_live_failure(pipe, pipe.primary_id,
+                                              time.monotonic())
             t_frame = (time.perf_counter() - t_wall) if pipe.is_live \
                 else idx / max(1.0, pipe.pipe.fps)
+            read_ms = (time.perf_counter() - loop_t0) * 1000.0
+            cam_seq, cam_age_ms = self._diag_cam_state(pipe)
             if not ok:
+                live_still_trying = (
+                    (multi_view and pipe.is_live) or pipe.primary.is_live)
+                if live_still_trying:
+                    # 实时相机断流/取流失败不是“视频结束”：看门狗正在
+                    # 重启取流/重开相机，这里跳过本帧继续等下一帧，不结束检测。
+                    self.msleep(10)
+                    continue
                 if self.loop:
                     self.logLine.emit("已到视频末尾，回到参考帧重新开始一轮")
                     self._finish_cycle(aborted=True, reason="loop")
@@ -1291,6 +1463,7 @@ class DetectEngine(QThread):
                         return self._finalize_run()
                     self.pipe = pipe
                     self._run_pipe = pipe
+                    self._reset_live_rec(pipe)
                     self._build_flow_gate(pipe)
                     if self._mode == "flow":
                         self._set_evidence(False, pipe)
@@ -1331,7 +1504,12 @@ class DetectEngine(QThread):
                 def _proc(vid, fv, _active=set(active), _t=float(t_frame)):
                     tr = pipe.track(fv, vid)
                     res = pipe.detect_view(vid, fv, _t, active_steps=_active)
-                    res.track_ok = bool(getattr(tr, "ok", True))
+                    tracker = getattr(pipe.views[vid].pipe, "tracker", None)
+                    fail_streak = int(getattr(tracker, "fail_streak", 0) or 0)
+                    patience = max(1, int(getattr(tracker, "lost_patience", 3)
+                                          or 3))
+                    res.track_ok = bool(getattr(tr, "ok", True)
+                                        or fail_streak < patience)
                     res.inliers = int(getattr(tr, "inliers", 0) or 0)
                     res.points = int(getattr(tr, "point_count", 0) or 0)
                     res.scale = float(getattr(tr, "scale", 1.0) or 1.0)
@@ -1387,6 +1565,7 @@ class DetectEngine(QThread):
             # 界面还没取走上一次结果时跳过绘制（省 10~25ms/帧），此时沿用上一帧画面，
             # 保证交给界面的快照始终带图，不会出现“状态在动、画面空了”。
             skip_render = self._skip_render_when_busy and self.slot.has_pending()
+            render_copy = self._render_needs_copy()
             if multi_view:
                 if not skip_render:
                     def _render(vid, fv, _state=state):
@@ -1396,7 +1575,8 @@ class DetectEngine(QThread):
                             fv, det_v, snap.fps, "",
                             state=_state if vid == pipe.primary_id else None,
                             view_id=vid,
-                            draw_panel=(vid == pipe.primary_id))
+                            draw_panel=(vid == pipe.primary_id),
+                            copy=render_copy)
 
                     futures = [view_pool.submit(_render, vid, fv)
                                for vid, fv in frames.items()]
@@ -1416,6 +1596,7 @@ class DetectEngine(QThread):
                         if vid == pipe.primary_id:
                             snap.canvas = canvas
                             self._last_canvas = canvas
+                            self._canvas_frame_no = idx
                 for vs in snap.views:
                     vs.canvas = self._last_view_canvases.get(vs.id)
                 if snap.canvas is None:
@@ -1426,13 +1607,15 @@ class DetectEngine(QThread):
                 self._timings[-1]["render"] = (t3 - t2) * 1000.0
             elif not skip_render:
                 try:
-                    snap.canvas = pipe.render(frame, detected, snap.fps, "")
+                    snap.canvas = pipe.render(
+                        frame, detected, snap.fps, "", copy=render_copy)
                     if self._flow_gate is not None:
                         try:
                             self._flow_gate.draw(snap.canvas)
                         except Exception:
                             pass
                     self._last_canvas = snap.canvas
+                    self._canvas_frame_no = idx
                 except Exception as exc:                    # 渲染异常不该拖垮检测
                     self.logLine.emit(f"渲染异常：{exc}")
                     snap.canvas = self._last_canvas
@@ -1447,17 +1630,227 @@ class DetectEngine(QThread):
             self._submit_clip(frame, snap, t_frame,
                               view_frames=(frames if multi_view else
                                            {pipe.primary_id: frame}))
-            self.slot.put(snap)
+            pending_before = self.slot.has_pending()
+            # 界面还没取走上一帧时保留它（它带的是新鲜画布）；不要把新状态
+            # 配上旧画布塞进槽里，否则界面会显示“状态是新的、图码框是旧的”。
+            if not skip_render:
+                self.slot.put(snap)
             if not multi_view:
                 self._timings.append({"track": (t1 - t0) * 1000.0,
                                       "detect": (t2 - t1) * 1000.0,
                                       "render": (time.perf_counter() - t2) * 1000.0})
             if float(snap.fps or 0) > 0:
                 self._fps_est = float(snap.fps)
+            self._diag_record(pipe, idx, t_frame, snap, track_res,
+                              skip_render, read_ms, loop_t0,
+                              cam_seq, cam_age_ms, pending_before)
             self._run_frames += 1
             idx += 1
 
         self._finalize_run()
+
+    # ------------------------------------------------------------ 诊断录像/日志
+    def _diag_cam_state(self, pipe):
+        """主视角海康相机的累计取帧序号与当前帧年龄（毫秒）。"""
+        try:
+            cap = pipe.primary.pipe.cap
+        except Exception:                             # noqa: BLE001
+            return None, None
+        seq = getattr(cap, "_seq", None)
+        latest_t = float(getattr(cap, "_latest_t", 0.0) or 0.0)
+        age = (time.monotonic() - latest_t) * 1000.0 if latest_t > 0 else None
+        return (int(seq) if seq is not None else None), age
+
+    def _open_diag(self, pipe) -> None:
+        if not self._diag_enabled:
+            return
+        try:
+            out_root = Path(self._out_dir)
+            if not out_root.is_absolute():
+                out_root = Path.cwd() / out_root
+            diag_dir = out_root / "diag"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            token = f"diag-{stamp}"
+            video = diag_dir / f"diag_{self.station.id}_{stamp}.mp4"
+            log_path = video.with_suffix(".jsonl")
+            fh = open(log_path, "w", encoding="utf-8", buffering=1)
+            rec = ClipRecorder(self._diag_cfg, on_event=self._on_diag_event)
+            rec.open(token, video, 0.0, self._diag_fps, (0, 0))
+            self._diag_rec = rec
+            self._diag_token = token
+            self._diag_fh = fh
+            self._diag_video_path = video
+            self._diag_log_path = log_path
+            self._diag_t0 = None
+            self._diag_seq_prev = None
+            self._diag_loop_prev = None
+            self._diag_events = []
+            self._diag_stats = {"frames": 0, "skip_render": 0,
+                                "ui_pending": 0, "marker_ran": 0,
+                                "marker_ok": 0, "track_lost": 0,
+                                "cam_frames": 0, "cam_dropped": 0}
+            self.logLine.emit(f"诊断录像开始：{video}")
+        except Exception as exc:                      # noqa: BLE001
+            self._diag_rec = None
+            self._diag_fh = None
+            self._diag_video_path = None
+            self._diag_log_path = None
+            self.logLine.emit(f"诊断录像启动失败：{exc}")
+
+    def _on_diag_event(self, event: dict) -> None:
+        """诊断录像写盘线程回调：记录结果，失败时明确提示。"""
+        ev = dict(event or {})
+        self._diag_events.append(ev)
+        status = str(ev.get("status") or "")
+        err = str(ev.get("error") or "")
+        if status not in ("saved", "closed") or err:
+            try:
+                self.logLine.emit(
+                    f"诊断录像异常（{status or '未知'}）：{err or '未知错误'}")
+            except Exception:                         # noqa: BLE001
+                pass
+
+    def _close_diag(self) -> None:
+        rec, self._diag_rec = self._diag_rec, None
+        stats = dict(self._diag_stats or {})
+        video = self._diag_video_path
+        log_path = self._diag_log_path
+        fh, self._diag_fh = self._diag_fh, None
+        if fh is not None:
+            try:
+                fh.flush()
+                fh.close()
+            except Exception:                         # noqa: BLE001
+                pass
+        if rec is not None:
+            try:
+                rec.close(self._diag_token, keep=True)
+            except Exception:                         # noqa: BLE001
+                pass
+            try:
+                rec.shutdown()
+            except Exception:                         # noqa: BLE001
+                pass
+            stats["dropped"] = int(getattr(rec, "dropped", 0) or 0)
+        events = list(self._diag_events or [])
+        if log_path is not None and video is not None:
+            summary = {
+                "station": str(self.station.id),
+                "video": str(video),
+                "meta": str(video.with_suffix(".video.json")),
+                "log": str(log_path),
+                "stats": stats,
+                "events": events,
+            }
+            status = "unknown"
+            try:
+                vmeta = json.loads(video.with_suffix(".video.json").read_text(
+                    encoding="utf-8"))
+                summary["video_meta"] = vmeta
+                status = str(vmeta.get("status") or "")
+            except Exception:                         # noqa: BLE001
+                pass
+            try:
+                log_path.with_suffix(".meta.json").write_text(
+                    json.dumps(summary, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+            except Exception:                         # noqa: BLE001
+                pass
+            ok = (status == "saved"
+                  and video.exists())
+            try:
+                if ok:
+                    self.logLine.emit(f"诊断录像已保存：{video}")
+                else:
+                    self.logLine.emit(
+                        f"诊断录像保存失败：{video}（{status or '无元数据'}）")
+            except Exception:                         # noqa: BLE001
+                pass
+        self._diag_video_path = None
+        self._diag_log_path = None
+
+    def _diag_record(self, pipe, idx, t_frame, snap, track_res,
+                     skip_render, read_ms, loop_t0, cam_seq, cam_age_ms,
+                     pending_before) -> None:
+        fh = self._diag_fh
+        if fh is None and self._diag_rec is None:
+            return
+        if self._diag_t0 is None:
+            self._diag_t0 = float(t_frame)
+        t_rel = float(t_frame) - float(self._diag_t0)
+        loop_ms = None
+        if self._diag_loop_prev is not None:
+            loop_ms = (loop_t0 - self._diag_loop_prev) * 1000.0
+        self._diag_loop_prev = loop_t0
+        cam_delta = None
+        if cam_seq is not None:
+            seq = int(cam_seq)
+            if self._diag_seq_prev is not None:
+                cam_delta = seq - self._diag_seq_prev
+            self._diag_seq_prev = seq
+        tm = self._timings[-1] if self._timings else {}
+        tracker = getattr(pipe.primary.pipe, "tracker", None)
+        marker = dict(getattr(pipe.pipe, "_marker_diag", {}) or {})
+        canvas = snap.canvas if snap is not None else None
+        canvas_size = ([int(canvas.shape[1]), int(canvas.shape[0])]
+                       if canvas is not None else None)
+        row = {
+            "t_rel": round(t_rel, 3),
+            "wall": datetime.now().isoformat(timespec="milliseconds"),
+            "idx": int(idx),
+            "frame_t": round(float(t_frame), 3),
+            "loop_ms": round(loop_ms, 1) if loop_ms is not None else None,
+            "read_ms": round(float(read_ms), 1),
+            "track_ms": round(float(tm.get("track", 0.0)), 1),
+            "detect_ms": round(float(tm.get("detect", 0.0)), 1),
+            "render_ms": round(float(tm.get("render", 0.0)), 1),
+            "cam_seq": int(cam_seq) if cam_seq is not None else None,
+            "cam_delta": cam_delta,
+            "cam_age_ms": (round(float(cam_age_ms), 1)
+                           if cam_age_ms is not None else None),
+            "track_ok_raw": (bool(getattr(track_res, "ok", True))
+                             if track_res is not None else None),
+            "track_ok": bool(getattr(snap, "track_ok", True)),
+            "inliers": int(getattr(snap, "inliers", 0) or 0),
+            "fail_streak": int(getattr(tracker, "fail_streak", 0) or 0),
+            "lost_patience": int(getattr(tracker, "lost_patience", 3) or 3),
+            "reanchored": (bool(getattr(track_res, "reanchored", False))
+                           if track_res is not None else False),
+            "skip_render": bool(skip_render),
+            "canvas_from": int(self._canvas_frame_no),
+            "ui_pending": bool(pending_before),
+            "marker": marker,
+            "fps_calc": round(float(getattr(snap, "fps", 0.0) or 0.0), 2),
+            "canvas_size": canvas_size,
+        }
+        rec = self._diag_rec
+        if rec is not None and canvas is not None:
+            rec.submit(self._diag_token, canvas, t_rel)
+            row["vid_submit"] = True
+        elif rec is not None:
+            row["vid_submit"] = False
+        if fh is not None:
+            try:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            except Exception:                         # noqa: BLE001
+                pass
+        st = self._diag_stats
+        st["frames"] = int(st.get("frames", 0)) + 1
+        if skip_render:
+            st["skip_render"] = int(st.get("skip_render", 0)) + 1
+        if pending_before:
+            st["ui_pending"] = int(st.get("ui_pending", 0)) + 1
+        if marker.get("ran"):
+            st["marker_ran"] = int(st.get("marker_ran", 0)) + 1
+            if marker.get("ok"):
+                st["marker_ok"] = int(st.get("marker_ok", 0)) + 1
+        if not row["track_ok"]:
+            st["track_lost"] = int(st.get("track_lost", 0)) + 1
+        if cam_delta is not None:
+            st["cam_frames"] = int(st.get("cam_frames", 0)) + max(0, cam_delta)
+            st["cam_dropped"] = (int(st.get("cam_dropped", 0))
+                                 + max(0, cam_delta - 1))
 
     def _finalize_run(self) -> None:
         """停止/异常都走这里：收尾本轮、关录像、释放相机、发 finishedCycle。"""
@@ -1466,6 +1859,7 @@ class DetectEngine(QThread):
         self._run_finalized = True
         self._finish_cycle(aborted=True, reason="stop")
         self._close_clip(keep=True)
+        self._close_diag()
         pool = getattr(self, "_run_view_pool", None)
         if pool is not None:
             try:
@@ -1585,7 +1979,7 @@ class DetectEngine(QThread):
                 if ("late", view.id) not in self._alarmed:
                     self._alarmed.add(("late", view.id))
                     self._emit_alarm("warning", "step_over",
-                                     f"{view.name} 超时，已按容差放行；"
+                                     f"{view.name} 超时，已按允许延后完成放行；"
                                      f"仍可补做，后续工步继续", state.time,
                                      key=f"step_over:{view.id}")
                 continue
@@ -1600,7 +1994,7 @@ class DetectEngine(QThread):
             if view.tolerated and ("ng", view.id) not in self._alarmed:
                 self._alarmed.add(("ng", view.id))
                 self._emit_alarm("warning", "tolerance_ng",
-                                 f"{view.name} 容差到期仍未完成，已记 NG；"
+                                 f"{view.name} 延后完成期限已到仍未完成，已记 NG；"
                                  f"整轮检测继续", state.time,
                                  key=f"tolerance_ng:{view.id}")
         limit = float(getattr(self.station.policy, "cycle_timeout_s", 0.0) or 0.0)
@@ -1689,7 +2083,14 @@ class DetectEngine(QThread):
             snap.gate_ready = bool(self._flow_gate.ready)
             snap.gate_window = tuple(self._flow_gate.window)
         if track_res is not None:
-            snap.track_ok = bool(getattr(track_res, "ok", True))
+            # 单帧 LK 失败时 tracker 仍沿用上一帧变换矩阵，不算真正丢失；
+            # 连续失败达到 lost_patience 才按丢失处理，避免报警刷屏。
+            tracker = getattr(getattr(getattr(pipe, "primary", None), "pipe", None),
+                              "tracker", None)
+            fail_streak = int(getattr(tracker, "fail_streak", 0) or 0)
+            patience = max(1, int(getattr(tracker, "lost_patience", 3) or 3))
+            snap.track_ok = bool(getattr(track_res, "ok", True)
+                                 or fail_streak < patience)
             snap.inliers = int(getattr(track_res, "inliers", 0))
             snap.points = int(getattr(track_res, "point_count", 0))
             snap.track_scale = float(getattr(track_res, "scale", 1.0))

@@ -706,7 +706,7 @@ class SettingsPage(PageBase):
 
         alarms = _SettingsCard("报警", "报警类型、提示方式与冷却/持续提醒")
         self.ck_alarm_cycle = QCheckBox("节拍超时")
-        self.ck_alarm_step = QCheckBox("工步超时 / 容差 NG")
+        self.ck_alarm_step = QCheckBox("工步超时 / 延后完成 NG")
         self.ck_alarm_track = QCheckBox("跟踪丢失")
         self.ck_alarm_clip = QCheckBox("录像失败/截断")
         self.ck_alarm_disk = QCheckBox("磁盘/配额")

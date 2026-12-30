@@ -711,6 +711,21 @@ DETECTOR_SPECS: dict[str, dict[str, Any]] = {
              "help": "电机进入稳态后再等这么久才开闸，避免吸头还没到板面就计数"},
         ],
     },
+    "marker_tip": {
+        "label": "电批批头定位",
+        "desc": ("用相机上的六棱台帽图码（ArUco Board）定位电批批头尖端；"
+                 "先在「工位 → 相机 → 标记定位」里启用、选好帽版本并填尖端偏移。"
+                 "只输出批头位置，不判定锁付动作。"),
+        "params": [
+            {"key": "hold_s", "label": "连续识别时长", "kind": "float",
+             "default": 0.3, "lo": 0.0, "hi": 30.0, "step": 0.1,
+             "unit": "s", "level": "basic",
+             "help": "批头持续被识别达到该时长才判定完成；0=第一帧识别到就完成"},
+            {"key": "require_stable", "label": "要求位姿稳定", "kind": "int",
+             "default": 0, "lo": 0, "hi": 1, "level": "basic",
+             "help": "1=只接受多帧稳定（stable）的位姿；0=检测到即可用"},
+        ],
+    },
 }
 
 # 检测器类型 -> 它属于工序状态机的哪一步（步骤顺序由配方决定）
@@ -721,6 +736,7 @@ DETECTOR_STEP_KEY = {
     "edge_checkpoint": "edge_ruler",
     "weld_mark": "weld",
     "dust_coverage": "vacuum",
+    "marker_tip": "marker",
 }
 
 # 检测器 -> 它需要哪一类 ROI（用于校验配方引用的 ROI 组是否齐全）
@@ -732,6 +748,12 @@ DETECTOR_ROI_KIND = {
     "weld_mark": "grid",
     "dust_coverage": "plane",
 }
+_ROI_KIND_LABELS = {
+    "zones": "区域块",
+    "bands": "长条区域",
+    "grid": "网格区域",
+    "plane": "整板区域",
+}
 
 # 检测器 -> 默认工艺阶段（仅用于分组统计；顺序仍由数组决定）
 _DEFAULT_PHASE = {
@@ -741,6 +763,7 @@ _DEFAULT_PHASE = {
     "edge_checkpoint": "装配",
     "weld_mark": "检验",
     "dust_coverage": "清洁",
+    "marker_tip": "定位",
 }
 
 
@@ -785,6 +808,10 @@ class CameraConfig:
     exposure_us: float = 8000.0     # 曝光时间，微秒（替代 OpenCV 的 -6 标度）
     gain_db: float = 0.0            # 增益 dB
     trigger_mode: str = "continuous"  # continuous | software | line0（硬触发）
+    # 软件 RGB 配色增益（1.0=不调整）；用于修正白平衡偏色，仅海康源生效
+    color_r_gain: float = 1.0
+    color_g_gain: float = 1.0
+    color_b_gain: float = 1.0
     # ---- 标记定位（ArUco/AprilTag，可选，默认关闭） ----
     intrinsics: str = ""            # camera.json；空=按 hfov_deg 近似
     hfov_deg: float = 60.0          # 近似内参用的水平视场角
@@ -1581,38 +1608,39 @@ def _quad_problem(quad) -> str:
 
 def validate_recipe(recipe: Recipe, calib: Calibration | None,
                     primary_view_id: str = "") -> list[Issue]:
-    """配方 + 标定的静态校验：顺序依赖、容差、ROI、参数、超时。"""
+    """配方 + 标定的静态校验：顺序依赖、允许延后完成、检测区域、参数、超时。"""
     issues: list[Issue] = []
     if not recipe.steps:
         issues.append(Issue("error", "配方里没有任何工步", recipe.id))
     if calib is not None and not any(
             g.rois for v in calib.views for g in v.groups):
         issues.append(Issue(
-            "error", f"标定 {calib.id} 是空标定（0 组 ROI）；"
+            "error", f"标定 {calib.id} 里没有任何检测区域；"
                      f"当前配置可能是自动生成的默认空配置，"
-                     f"请载入生产工作区或先在配置台画 ROI",
+                     f"请载入生产工作区或先在配置台画好检测区域",
             calib.id))
         return issues
     ids = [s.id for s in recipe.steps]
     if len(ids) != len(set(ids)):
-        issues.append(Issue("error", "工步 id 重复", recipe.name))
+        issues.append(Issue("error", "有两个工步使用了相同的内部编号", recipe.name))
     index = {s.id: i for i, s in enumerate(recipe.steps)}
     seen_detectors: dict[str, str] = {}
     warned_copied: set[tuple[str, str]] = set()
     for i, st in enumerate(recipe.steps):
         where = st.display_name(i + 1)
         if st.detector not in DETECTOR_SPECS:
-            issues.append(Issue("error", f"未知检测器类型 {st.detector}", where))
+            issues.append(Issue("error", f"检测方式设置无效（{st.detector}）", where))
             continue
         if st.detector in seen_detectors:
-            issues.append(Issue("warn", f"检测器 {st.detector} 在配方里出现多次"
+            issues.append(Issue("warn", f"检测方式「{detector_label(st.detector)}」"
+                                        f"在配方里出现多次"
                                         f"（{seen_detectors[st.detector]} / {where}），"
-                                        f"同一视角内会共用同一份检测统计", where))
+                                        f"同一相机内会共用同一份检测结果", where))
         seen_detectors.setdefault(st.detector, where)
         # ---- 多视角：视角存在性 / ROI / item 对应 ----
         fusion = str(getattr(st, "fusion", "primary") or "primary")
         if fusion not in FUSION_MODES:
-            issues.append(Issue("error", f"未知的多视角融合方式 {fusion!r}", where))
+            issues.append(Issue("error", "多相机判定方式设置无效", where))
             fusion = "primary"
         try:
             quorum = max(1, int(getattr(st, "quorum", 1) or 1))
@@ -1625,8 +1653,8 @@ def validate_recipe(recipe: Recipe, calib: Calibration | None,
                 cv = calib.view(vid)
                 if cv is None:
                     issues.append(Issue(
-                        "error", f"视角 {vid} 不在标定 {calib.id} 里；"
-                                 f"请先为该相机创建标定视角", where))
+                        "error", f"相机 {vid} 还没有标定（标定 {calib.id} 里找不到）",
+                        where))
                 else:
                     view_objs.append((vid, cv))
         need_kind = DETECTOR_ROI_KIND.get(st.detector)
@@ -1635,11 +1663,11 @@ def validate_recipe(recipe: Recipe, calib: Calibration | None,
                 group = cv.group(ref)
                 if group is None:
                     issues.append(Issue(
-                        "error", f"视角 {vid} 的标定里没有 ROI 组 {ref}", where))
+                        "error", f"相机 {vid} 的标定里没有检测区域组 {ref}", where))
                     continue
                 if not group.rois:
                     issues.append(Issue(
-                        "error", f"视角 {vid} 的 ROI 组 {ref} 是空的（0 个 ROI）",
+                        "error", f"相机 {vid} 的检测区域组 {ref} 是空的（0 个检测区域）",
                         where))
                 else:
                     for roi in group.rois:
@@ -1647,57 +1675,59 @@ def validate_recipe(recipe: Recipe, calib: Calibration | None,
                         if problem:
                             issues.append(Issue(
                                 "error",
-                                f"视角 {vid} 的 ROI 组 {ref} / "
+                                f"相机 {vid} 的检测区域组 {ref} / "
                                 f"{roi.name or '?'} 坐标无效：{problem}", where))
                 if (getattr(group, "copied_from", "")
                         and (vid, ref) not in warned_copied):
                     warned_copied.add((vid, ref))
                     issues.append(Issue(
                         "warn",
-                        f"视角 {vid} 的 ROI 组 {ref} 继承自 {group.copied_from}，"
-                        f"未按本视角重画；检测可能偏位"
-                        f"（确认后请在工位页点「ROI 已重画」）", where))
+                        f"相机 {vid} 的检测区域组 {ref} 继承自 {group.copied_from}，"
+                        f"还没有按这台相机重画；检测可能偏位"
+                        f"（确认后请在工位页点「检测区域已重画」）", where))
             if st.roi_refs and need_kind and need_kind not in cv.kinds():
                 issues.append(Issue(
-                    "warn", f"检测器 {st.detector} 需要 {need_kind} 类型的 ROI，"
-                            f"视角 {vid} 的标定里没有", where))
+                    "warn", f"检测方式「{detector_label(st.detector)}」需要"
+                            f"{_ROI_KIND_LABELS.get(need_kind, need_kind)}类型的检测区域，"
+                            f"相机 {vid} 的标定里没有", where))
         # 工步级融合：各视角必须看到同一组 item，否则进度不可比
         if len(view_objs) > 1 and fusion in ("any", "all", "quorum"):
             sets = {vid: frozenset(step_item_keys(st, calib, vid))
                     for vid, _cv in view_objs}
             if len(set(sets.values())) > 1:
                 detail = "、".join(f"{vid}:{len(s)}" for vid, s in sets.items())
-                msg = (f"各视角的 ROI item 集合不一致（{detail}）；"
-                       f"工步级 {fusion} 融合可能永远无法完成，"
-                       f"各视角只看一部分时请改用 items_any/items_all")
+                msg = (f"各相机的检测部位数量不一致（{detail}）；"
+                       f"当前多相机判定规则可能永远无法完成，"
+                       f"只看部分部位的相机请改用“按检测部位合并”")
                 issues.append(Issue("error" if fusion == "all" else "warn", msg, where))
         if fusion == "quorum":
             if view_objs and quorum > len(view_objs):
                 issues.append(Issue(
-                    "error", f"quorum={quorum} 大于 assigned 视角数 {len(view_objs)}", where))
+                    "error", f"至少通过数 {quorum} 超过参与判定的相机数量 {len(view_objs)}",
+                    where))
         if fusion in ("items_any", "items_all"):
             if _legacy_dust_heatmap(st):
                 issues.append(Issue(
-                    "error", "dust_coverage 的旧热图模式没有稳定 item 身份，"
-                             "不能使用 items_any/items_all；请改用 ring/zone 模式或工步级融合",
+                    "error", "当前吸尘检测使用的旧版覆盖图没有固定的检测部位编号，"
+                             "不能按检测部位合并；请改用环/分区模式",
                     where))
             union: set = set()
             for vid, _cv in view_objs:
                 union |= step_item_keys(st, calib, vid)
             if view_objs and not union:
                 issues.append(Issue(
-                    "error", f"{fusion} 需要可对应的 ROI item，但当前标定里没有", where))
+                    "error", "当前合并方式需要对应的检测部位，但标定里没有可用的", where))
             if (view_objs and str(st.complete.mode) == "count_changed"
                     and float(st.complete.need) > len(union)):
                 issues.append(Issue(
-                    "error", f"count_changed.need={st.complete.need:g} 超过各视角 item "
-                             f"并集 {len(union)}，永远不会完成", where))
+                    "error", f"需要变化的目标数量 {st.complete.need:g} 超过各相机"
+                             f"检测部位总数 {len(union)}，永远无法完成", where))
         _, pissues = coerce_params(st.detector, st.params)
         issues.extend(Issue(x.level, x.message, where) for x in pissues)
         for p in param_specs(st.detector):
             if p["key"] not in st.params:
-                issues.append(Issue("warn", f"参数 {p['key']} 未配置，将用默认值 "
-                                            f"{p['default']}", where))
+                issues.append(Issue("warn", f"检测参数「{p.get('label', p['key'])}」"
+                                            f"未填写，将使用默认值 {p['default']}", where))
         # ---- 焊环：容易把“防误标”门控调穿的组合 ----
         if st.detector == "weld_mark":
             p = st.params or {}
@@ -1705,94 +1735,103 @@ def validate_recipe(recipe: Recipe, calib: Calibration | None,
                 preink = str(p.get("preink_mode", "off") or "off")
                 if preink != "off":
                     issues.append(Issue(
-                        "warn", f"preink_mode={preink}：解锁前已经存在的线也会被检查；"
-                                "accept 会直接计入完成，需工艺/质量确认并建议单列统计",
+                        "warn", "已启用“预画线处理”：开始检查前已经存在的画线也会被检查；"
+                                "若选了自动接受会直接算完成，请工艺/质量确认",
                         where))
                 if (int(p.get("require_contact", 1)) == 0
                         and int(p.get("order_gate", 1)) == 0):
                     issues.append(Issue(
-                        "warn", "require_contact=0 且 order_gate=0：无接触/无顺序门控，"
-                                "历史上这种组合会在几秒内误标大量环，建议至少保留一个",
+                        "warn", "接触确认和顺序门控都被关闭：没有这两层保护时，"
+                                "几秒内可能把大量焊环误判为已画，建议至少保留一项",
                         where))
                 if int(p.get("persist_frames", 5)) < 3:
                     issues.append(Issue(
-                        "warn", "persist_frames < 3：持续证据太短，移动的笔尖容易误标",
+                        "warn", "持续确认帧数少于 3：证据太短，移动中的笔尖容易误判",
                         where))
                 if float(p.get("abs_min", 0.028)) < 0.015:
                     issues.append(Issue(
-                        "warn", "abs_min 低于建议范围（<0.015）："
-                                "线占比绝对下限过松，容易把反光/印刷暗记当笔迹",
+                        "warn", "画线占比下限过低（低于 0.015）："
+                                "容易把反光或印刷暗记当成笔迹",
                         where))
                 if (int(p.get("order_gate", 1)) == 1
                         and float(p.get("candidate_fresh_s", 2.0)) < 1.0):
                     issues.append(Issue(
-                        "warn", "candidate_fresh_s < 1s：顺序门控下候选过期太快，"
-                                "工人稍慢/回头补做时容易丢真线",
+                        "warn", "候选有效期短于 1 秒：工人动作稍慢或回头补做时，"
+                                "容易漏掉真实画线",
                         where))
                 if (p.get("confirm") is not None
                         and int(p.get("confirm")) != 10):
                     issues.append(Issue(
-                        "warn", "confirm 是旧版兼容参数，v3 状态机实际使用 "
-                                "persist_frames/quiet_s/verify_s，改 confirm 不会生效",
+                        "warn", "“连续确认次数”是旧版兼容参数，当前版本不再使用；"
+                                "请调整“持续确认帧数 / 静默时长 / 复核时长”",
                         where))
             except (TypeError, ValueError):
                 pass
         # ---- 顺序/解锁 ----
         mode = normalize_gate_mode(st.gate.mode)
         if mode not in GATE_MODES:
-            issues.append(Issue("error", f"未知的解锁方式 {st.gate.mode!r}", where))
+            issues.append(Issue("error", "开始条件设置无效", where))
         if mode == "manual":
-            issues.append(Issue("warn", "manual 模式需要手动放行；"
-                                        "主界面暂未提供手动放行入口", where))
+            issues.append(Issue("warn", "开始条件设为“人工确认后开始”，"
+                                        "但主界面暂未提供人工放行入口", where))
         if mode in ("after_step", "after_progress"):
             after = str(st.gate.after or "")
             if not after:
                 if i > 0:
-                    issues.append(Issue("warn", "没有指定依赖工步，运行时按前一步处理", where))
+                    issues.append(Issue("warn", "没有指定等待哪一步，运行时按上一步处理", where))
             elif after == st.id:
-                issues.append(Issue("error", "解锁依赖指向自己", where))
+                issues.append(Issue("error", "开始条件等待的是本步自己", where))
             elif after not in index:
-                issues.append(Issue("error", f"解锁依赖的工步 {after} 不存在", where))
+                issues.append(Issue("error", f"开始条件等待的工步 {after} 不存在", where))
             elif index[after] >= i:
-                issues.append(Issue("error", f"解锁依赖指向后面的工步 {after}；"
-                                             f"严格顺序下必须依赖前序工步", where))
+                issues.append(Issue("error", f"开始条件等待的是后面的工步 {after}；"
+                                             f"严格顺序下只能等待前面的工步", where))
             elif not recipe.steps[index[after]].enabled:
-                issues.append(Issue("warn", f"依赖的工步 {after} 已停用，"
-                                            f"运行时按已满足处理", where))
+                issues.append(Issue("warn", f"等待的工步 {after} 已停用，"
+                                            f"运行时会当作已经完成", where))
             elif not recipe.steps[index[after]].required:
-                issues.append(Issue("warn", f"依赖的工步 {after} 是可选工步；"
-                                            f"它未完成时本步会一直等待", where))
+                issues.append(Issue("warn", f"等待的工步 {after} 不是必须完成的步骤；"
+                                            f"它没完成时本步会一直等待", where))
         if i == 0 and mode != "at_start":
-            issues.append(Issue("warn", "第一步不是 at_start，可能一开始就处于等待状态", where))
+            issues.append(Issue("warn", "第一步不是“一开始就检查”，"
+                                        "可能一开始就处于等待状态", where))
         if i > 0 and mode == "at_start":
-            issues.append(Issue("warn", "非第一步使用 at_start，会与前面的工步并行评估", where))
+            issues.append(Issue("warn", "不是第一步，却设为“一开始就检查”，"
+                                        "会与前面的工步同时进行", where))
         if i > 0 and float(st.gate.fallback_s) > 0 and mode != "at_start":
-            issues.append(Issue("warn", f"兜底 {st.gate.fallback_s:.0f}s 后会绕过前序工步；"
-                                        f"如只想容差放行请用 tolerance", where))
+            issues.append(Issue("warn", f"等待超时设为 {st.gate.fallback_s:.0f} 秒，"
+                                        f"到时会跳过等待直接继续；"
+                                        f"只想允许延后完成请使用“允许延后完成”", where))
         # ---- 容差 ----
         tol = st.tolerance or ToleranceRule()
         if tol.enabled:
             if float(st.timeout_s) <= 0:
-                issues.append(Issue("warn", "容差会在本步激活后立即放行（超时为 0）", where))
+                issues.append(Issue("warn", "允许延后完成但本步限时为 0，"
+                                            "本步一激活就会立即放行", where))
             if float(tol.grace_s) < 0:
-                issues.append(Issue("error", "容差宽限秒数不能为负", where))
+                issues.append(Issue("error", "宽限时间不能为负数", where))
             if tol.keep_until:
                 if tol.keep_until not in index:
-                    issues.append(Issue("error", f"补做截止工步 {tol.keep_until} 不存在", where))
+                    issues.append(Issue("error", f"最晚补做到的工步 {tol.keep_until} 不存在",
+                                        where))
                 elif index[tol.keep_until] < i:
-                    issues.append(Issue("error", "补做截止工步在本步之前，永远不会生效", where))
+                    issues.append(Issue("error", "最晚补做到的工步在本步之前，"
+                                                 "永远不会生效", where))
             if tol.on_expire not in ("continue", "block"):
-                issues.append(Issue("warn", f"未知的容差到期处理 {tol.on_expire!r}，"
-                                            f"按 continue 处理", where))
+                issues.append(Issue("warn", "到期后处理方式设置无效，"
+                                            "按“允许后续继续”处理", where))
             if tol.on_expire == "block" and not st.required:
-                issues.append(Issue("warn", "可选工步的容差设为阻塞，建议改为 continue", where))
+                issues.append(Issue("warn", "不是必须完成的工步，到期后却设为继续等待，"
+                                            "建议改为允许后续继续", where))
         elif float(tol.grace_s) > 0 or tol.keep_until:
-            issues.append(Issue("warn", "容差未启用，宽限/补做截止设置不会生效", where))
+            issues.append(Issue("warn", "未启用“允许延后完成”，"
+                                        "宽限时间和最晚补做到的设置不会生效", where))
         # ---- 完成判据 ----
         if st.complete.mode in ("coverage", "ratio") and not (0.0 < float(st.complete.need) <= 1.0):
-            issues.append(Issue("warn", "完成判据阈值应在 (0, 1] 之间", where))
+            issues.append(Issue("warn", "完成条件中的比例值应在 0 到 1 之间（不含 0）", where))
         if st.complete.mode == "count_changed" and float(st.complete.need) < 1:
-            issues.append(Issue("warn", "count_changed 的 need 应为需要翻转的个数（≥1）", where))
+            issues.append(Issue("warn", "按“发生变化的目标数”判定时，"
+                                        "判定值应为需要变化的目标个数（至少 1）", where))
     # 依赖成环（显式 after 链）；同一个环只报一次
     reported_cycles: set[frozenset] = set()
     for start in recipe.steps:
@@ -1806,14 +1845,17 @@ def validate_recipe(recipe: Recipe, calib: Calibration | None,
                 cycle = frozenset(seen | {cur.id})
                 if cycle not in reported_cycles:
                     reported_cycles.add(cycle)
-                    names = " → ".join(s.id for s in recipe.steps if s.id in cycle)
-                    issues.append(Issue("error", f"工步解锁依赖成环：{names}",
+                    names = " → ".join(s.action_name() for s in recipe.steps
+                                       if s.id in cycle)
+                    issues.append(Issue("error", f"工步的开始条件互相等待，"
+                                                 f"形成死循环：{names}",
                                         start.display_name(1)))
                 break
             seen.add(cur.id)
             cur = recipe.step_by_id(cur.gate.after)
     if recipe.runtime.strict and any(not s.required for s in recipe.steps):
-        issues.append(Issue("warn", "严格顺序模式下存在“可选”工步，可选工步不会阻塞后续",
+        issues.append(Issue("warn", "严格顺序模式下存在“不必须完成”的工步，"
+                                        "它们不会阻塞后面的工步",
                             recipe.name))
     return issues
 
@@ -1883,8 +1925,8 @@ def validate_station(station: Station, calib: Calibration | None,
                 hik_serials[key] = cid
             if str(cam.trigger_mode or "continuous") not in ("continuous", "software", "line0"):
                 issues.append(Issue(
-                    "error", f"相机 {cid} 的海康触发方式 {cam.trigger_mode!r} 非法"
-                             f"（continuous / software / line0）", station.id))
+                    "error", f"相机 {cid} 的海康触发方式设置无效；"
+                             f"只能选连续采集、软件触发或硬触发", station.id))
         if cam.source == "device":
             try:
                 idx = int(cam.device_index)
@@ -1902,7 +1944,7 @@ def validate_station(station: Station, calib: Calibration | None,
             if cv is None:
                 issues.append(Issue(
                     "error", f"相机 {cid} 在标定 {calib.id} 里没有对应视角；"
-                             f"请在标定中新增 views[{cid}]", station.id))
+                             f"请在标定中为这台相机添加视角", station.id))
             else:
                 if int(cam.width) > 0 and int(cam.height) > 0:
                     want = (int(cam.width), int(cam.height))
@@ -1910,30 +1952,31 @@ def validate_station(station: Station, calib: Calibration | None,
                         issues.append(Issue(
                             "warn", f"相机 {cid} 请求 {want[0]}x{want[1]}，标定视角参考帧是 "
                                     f"{cv.frame_size[0]}x{cv.frame_size[1]}；"
-                                    f"ROI 按参考帧坐标，尺寸不同会偏位", station.id))
+                                    f"检测区域按参考帧坐标绘制，尺寸不同会偏位",
+                            station.id))
                 # 运行时每个启用相机都会建 pipeline，RoiConfig 必须有 valid main_board；
                 # 整个标定全空时由 validate_recipe 给一条“空标定”，这里不再重复
                 if not calib_empty:
                     main = cv.group("main_board")
                     if main is None:
                         issues.append(Issue(
-                            "error", f"相机 {cid} 的标定视角没有 main_board（工件平面）"
-                                     f"ROI 组；检测无法初始化", station.id))
+                            "error", f"相机 {cid} 的标定里没有整板（工件平面）"
+                                     f"检测区域组；检测无法初始化", station.id))
                     elif not main.rois:
                         issues.append(Issue(
-                            "error", f"相机 {cid} 的 main_board ROI 组是空的（0 个 ROI）；"
-                                     f"检测无法初始化", station.id))
+                            "error", f"相机 {cid} 的整板检测区域组是空的"
+                                     f"（0 个检测区域）；检测无法初始化", station.id))
                     else:
                         problem = _quad_problem(main.rois[0].quad)
                         if problem:
                             issues.append(Issue(
-                                "error", f"相机 {cid} 的 main_board ROI 坐标无效：{problem}",
+                                "error", f"相机 {cid} 的整板检测区域坐标无效：{problem}",
                                 station.id))
                         if getattr(main, "copied_from", ""):
                             issues.append(Issue(
-                                "warn", f"相机 {cid} 的 main_board ROI 继承自 "
-                                        f"{main.copied_from}，未按本视角重画；"
-                                        f"确认后请在工位页点「ROI 已重画」",
+                                "warn", f"相机 {cid} 的整板检测区域继承自 "
+                                        f"{main.copied_from}，还没有按这台相机重画；"
+                                        f"确认后请在工位页点「检测区域已重画」",
                                 station.id))
         if cam.mono and recipe is not None:
             color_steps = []
@@ -1961,7 +2004,7 @@ def validate_station(station: Station, calib: Calibration | None,
             if (bool(cam.enabled) and bool(cam.required)
                     and not assigned.get(str(cam.id))):
                 issues.append(Issue(
-                    "warn", f"相机 {cam.id} 是必需视角但没有分配任何工步；"
+                    "warn", f"相机 {cam.id} 是必须的相机但没有分配任何工步；"
                             f"仍会录像，但不阻塞开件/不会触发 view_lost",
                     station.id))
         for st in recipe.steps:
@@ -1971,10 +2014,24 @@ def validate_station(station: Station, calib: Calibration | None,
                 cam = station.camera_by_id(str(vid))
                 if cam is None:
                     issues.append(Issue(
-                        "error", f"工步引用的视角 {vid} 不在工位里", st.name or st.id))
+                        "error", f"工步引用的相机 {vid} 不在工位里", st.name or st.id))
                 elif not bool(cam.enabled):
                     issues.append(Issue(
-                        "error", f"工步引用的视角 {vid} 已停用", st.name or st.id))
+                        "error", f"工步引用的相机 {vid} 已停用", st.name or st.id))
+            if st.detector == "marker_tip":
+                for vid in step_view_ids(st, calib, primary_id):
+                    cam = station.camera_by_id(str(vid))
+                    if cam is None:
+                        continue
+                    m = dict(getattr(cam, "marker", {}) or {})
+                    enabled = bool(m.get("enable", m.get("enabled", False)))
+                    if (not enabled
+                            or str(m.get("role") or "shadow").lower() == "off"):
+                        issues.append(Issue(
+                            "warn",
+                            f"「{st.action_name()}」需要图码定位，但相机 {vid} 的"
+                            f"标记定位未启用；请到 工位→相机 点「标记定位…」配置",
+                            st.action_name() or st.id))
     return issues
 
 
@@ -2019,8 +2076,9 @@ def station_from_dict(data: dict) -> Station:
         src = cams[0]
         for fname in ("id", "name", "enabled", "required", "role", "backend",
                       "fourcc", "buffer_size", "hik_serial", "exposure_us",
-                      "gain_db", "trigger_mode", "intrinsics", "hfov_deg",
-                      "marker"):
+                      "gain_db", "trigger_mode", "color_r_gain",
+                      "color_g_gain", "color_b_gain", "intrinsics",
+                      "hfov_deg", "marker"):
             if fname not in raw_cam:
                 setattr(cam, fname, getattr(src, fname))
         if not str(cam.id or "").strip():

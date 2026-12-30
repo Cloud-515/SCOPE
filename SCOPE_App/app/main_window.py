@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import asdict, replace
@@ -83,10 +84,20 @@ class MainWindow(QMainWindow):
         self._last_snap = None
         self._last_snap_ts = 0.0
         self._engine_started_ts = 0.0
+        self._ui_diag_enabled = bool(
+            ((self.app_cfg.get("output") or {}).get("diag") or {})
+            .get("enabled", False))
+        self._ui_diag_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._ui_diag_fh = None
+        self._ui_diag_path: Path | None = None
+        self._ui_last_tick0: float | None = None
+        self._ui_diag_snap_ms = 0.0
+        self._ui_diag_has_snap = False
         self._stream_state = ""
         self._stale_alert_ts = 0.0
         self._compact_topbar = False
         self._studio_mode = False
+        self._subpage_mode = False
         self._ultra_compact = False
         self._lamp_labels = True
         self._source_desc = ""
@@ -164,8 +175,11 @@ class MainWindow(QMainWindow):
         self._bind_shortcuts()
 
         self._ui_timer = QTimer(self)
+        # Windows 默认计时器粒度 15.6ms：33ms 粗计时器会被抬到 ~47ms（21Hz），
+        # 界面永远追不上 30fps 相机（实测 30% 快照积压）。PreciseTimer 才能稳定 30ms。
+        self._ui_timer.setTimerType(Qt.PreciseTimer)
         self._ui_timer.timeout.connect(self._tick)
-        self._ui_timer.start(33)                     # ~30 Hz 刷新
+        self._ui_timer.start(30)                     # ~33 Hz 刷新
         self._reload_timer = QTimer(self)
         self._reload_timer.timeout.connect(self._check_hot_reload)
         self._reload_timer.start(2000)
@@ -181,7 +195,7 @@ class MainWindow(QMainWindow):
         if cal is not None and not any(
                 g.rois for v in cal.views for g in v.groups):
             self._log(
-                f"标定 {cal.id} 是空标定（0 组 ROI），检测无法运行；"
+                f"标定 {cal.id} 里没有任何检测区域，检测无法运行；"
                 f"当前配置目录 {self.store.root.resolve()}。"
                 "请确认启动工作区（SCOPE_HOME）或先完成标定。",
                 level="WARN", source="CONFIG", kind="empty_calib")
@@ -234,9 +248,11 @@ class MainWindow(QMainWindow):
         self.cb_recipe.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cb_recipe.setMinimumContentsLength(12)
+        self.cb_recipe.setToolTip(
+            "生产配方：切换后按该配方运行；草稿/归档需先在配方页设为「生效」")
         self.cb_recipe.currentIndexChanged.connect(self._on_recipe_changed)
         self.lbl_station_title = QLabel("工位")
-        self.lbl_recipe_title = QLabel("配方")
+        self.lbl_recipe_title = QLabel("生产配方")
 
         self.btn_source = QPushButton("视频源：未选择")
         self.btn_source.setProperty("role", "tool")
@@ -304,6 +320,16 @@ class MainWindow(QMainWindow):
             r1.addWidget(self.lbl_studio_prod)
             r1.addWidget(self.btn_studio_stop_prod)
             r1.addSpacing(8)
+            r1.addWidget(self.clock)
+            return
+        if self._subpage_mode:
+            # 非监控页：只保留工位/生产配方与时钟，顶栏收成单行
+            r1.addWidget(self._tb_logo)
+            r1.addSpacing(6)
+            r1.addWidget(self.cb_station, 0)
+            r1.addWidget(self.cb_recipe, 1)
+            r1.addWidget(self.btn_alarm)
+            r1.addStretch(1)
             r1.addWidget(self.clock)
             return
         if compact:
@@ -394,7 +420,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
-        self._set_studio_mode(NAV_ITEMS[index][0] == "calib")
+        self._set_page_mode(NAV_ITEMS[index][0])
         page = self.pages.currentWidget()
         callback = getattr(page, "on_show", None)
         if callable(callback):
@@ -468,7 +494,7 @@ class MainWindow(QMainWindow):
         self.live_page.nextCycleRequested.connect(self._on_next_cycle)
         self.live_page.manualConfirmRequested.connect(self._on_manual_confirm)
         self.live_page.pickFileRequested.connect(lambda: self.choose_source("file"))
-        self.live_page.pickCameraRequested.connect(lambda: self.choose_source("camera"))
+        self.live_page.pickCameraRequested.connect(lambda: self.choose_source())
         self.live_page.useStationSourceRequested.connect(self.use_station_source)
         self.pages.addWidget(self.live_page)
 
@@ -669,7 +695,7 @@ class MainWindow(QMainWindow):
         self._compact_topbar = compact
         self._layout_topbar(compact)
         self._topbar.setFixedHeight(
-            50 if (self._studio_mode or not compact) else 84)
+            50 if (self._studio_mode or self._subpage_mode or not compact) else 84)
         self._set_topbar_sizes(compact)
         if compact:
             self._lamp_labels = True
@@ -677,16 +703,19 @@ class MainWindow(QMainWindow):
                 full = str(lamp.property("fullText") or "")
                 lamp.setText(f"● {full}")
 
-    def _set_studio_mode(self, enabled: bool) -> None:
-        """配置台页收成单行顶栏：不在编辑框时误启动生产检测。"""
-        if enabled == self._studio_mode:
+    def _set_page_mode(self, page_key: str) -> None:
+        """按当前页切换顶栏：配置台/非监控页收成单行，监控页保留运行控制。"""
+        studio = page_key == "calib"
+        subpage = page_key not in ("live", "calib")
+        if studio == self._studio_mode and subpage == self._subpage_mode:
             return
-        self._studio_mode = enabled
+        self._studio_mode = studio
+        self._subpage_mode = subpage
         self._layout_topbar(self._compact_topbar)
         self._topbar.setFixedHeight(
-            50 if (enabled or not self._compact_topbar) else 84)
+            50 if (studio or subpage or not self._compact_topbar) else 84)
         self._set_topbar_sizes(self._compact_topbar)
-        if enabled:
+        if studio:
             self._refresh_studio_prod()
 
     def _refresh_studio_prod(self) -> None:
@@ -704,19 +733,27 @@ class MainWindow(QMainWindow):
 
     def _set_topbar_sizes(self, compact: bool) -> None:
         studio = self._studio_mode
-        self.title_label.setVisible(not compact and not studio)
-        self.lbl_station_title.setVisible(not compact and not studio)
-        self.lbl_recipe_title.setVisible(not compact and not studio)
+        subpage = self._subpage_mode
+        show_title = not (compact or studio or subpage)
+        self.title_label.setVisible(show_title)
+        self.lbl_station_title.setVisible(show_title)
+        self.lbl_recipe_title.setVisible(show_title)
         for widget in (self.btn_source, self.lamp_cam, self.lamp_track,
                        self.btn_run, self.btn_pause, self.btn_stop,
                        self.btn_validate):
-            widget.setVisible(not studio)
+            widget.setVisible(not (studio or subpage))
         self.lbl_studio_prod.setVisible(studio)
         self.btn_studio_stop_prod.setVisible(
             studio and self.engine is not None)
         if studio:
             self.cb_station.setMinimumWidth(260)
             self.cb_recipe.setMinimumWidth(380)
+            self.btn_alarm.setFixedWidth(50)
+            self._position_alarm_badge()
+            return
+        if subpage:
+            self.cb_station.setMinimumWidth(300)
+            self.cb_recipe.setMinimumWidth(420)
             self.btn_alarm.setFixedWidth(50)
             self._position_alarm_badge()
             return
@@ -1260,7 +1297,9 @@ class MainWindow(QMainWindow):
             "源" if self._compact_topbar else f"视频源：{self._source_desc}")
         self.btn_source.setToolTip(self._source_desc)
         if self.station is not None:
-            self.live_page.show_empty_state(self.source_description())
+            # 只更新引导页上的源描述，不能把正在显示的画面切回“尚未选择
+            # 视频源”的引导页；否则运行中重选源会让监控画面直接消失。
+            self.live_page.set_station_source(self.source_description())
 
     def choose_source(self, kind: str | None = None) -> bool:
         """打开「选择视频源」对话框；返回是否已确定一个可用的源。"""
@@ -1303,7 +1342,9 @@ class MainWindow(QMainWindow):
         else:
             saved = "（仅本次运行有效）"
         self._update_source_label()
-        self._log(f"视频源已设为 {self.source_description()}{saved}")
+        suffix = ("；检测仍在运行，新视频源将在下次开始检测时生效"
+                  if self.engine is not None else "")
+        self._log(f"视频源已设为 {self.source_description()}{saved}{suffix}")
         return True
 
     def use_station_source(self) -> None:
@@ -1372,12 +1413,12 @@ class MainWindow(QMainWindow):
             # 空标定强开必崩（空 quad reshape），直接拦住，不给“仍要开始”
             QMessageBox.critical(
                 self, "无法开始检测",
-                f"当前标定 {cal.id} 没有任何 ROI。\n\n"
+                f"当前标定 {cal.id} 没有任何检测区域。\n\n"
                 f"配置目录：{self.store.root.resolve()}\n\n"
                 "这通常是启动时没有找到生产配置、生成了默认空配置。\n"
                 "请用 SCOPE_HOME 指向已有工作区，或先在配置台完成标定。")
             self._log(
-                f"标定 {cal.id} 是空标定（0 组 ROI），已阻止开始检测；"
+                f"标定 {cal.id} 里没有任何检测区域，已阻止开始检测；"
                 f"配置目录 {self.store.root.resolve()}",
                 level="ERROR", source="CONFIG", kind="empty_calib")
             return
@@ -1392,11 +1433,11 @@ class MainWindow(QMainWindow):
         copied = [i for i in issues
                   if i.level != "error" and "继承自" in str(i)]
         if copied and not errors:
-            text = ("以下视角的 ROI 是从其他视角复制的，尚未确认按本视角重画：\n\n"
+            text = ("以下视角的检测区域是从其他视角复制的，尚未确认按本视角重画：\n\n"
                     + "\n".join(str(i) for i in copied[:6])
                     + "\n\n仍要开始检测吗？")
             if QMessageBox.warning(
-                    self, "ROI 未重画", text,
+                    self, "检测区域未重画", text,
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No) != QMessageBox.Yes:
                 return
@@ -1590,7 +1631,7 @@ class MainWindow(QMainWindow):
                 if notes:
                     self._log(f"视角 {v.get('id')} 参数未完全生效：" + "；".join(notes),
                               level="WARN", source="ENGINE", kind="camera")
-            self._log(f"参考帧/ROI：{info.get('roi')}", source="ENGINE")
+            self._log(f"参考帧/检测区域：{info.get('roi')}", source="ENGINE")
             return
         self.sb_source.setText(f"源 {info['video']}  {info['size'][0]}×{info['size'][1]}"
                                f" @ {info['fps']:.1f}fps")
@@ -1885,15 +1926,57 @@ class MainWindow(QMainWindow):
                 self._stale_alert_ts = now
                 # 只写一条 INFO 供状态栏/日志追溯；报警由 _on_alarm 统一写，
                 # 避免同一次断流出现两条 WARN。
-                self._log("视频信号中断：超过 1.5 秒没有新画面",
+                self._log("视频信号中断：超过 1.5 秒没有新画面，正在自动重连相机",
                           level="INFO", source="ENGINE", kind="video_stale")
-                self._on_alarm("warning", "视频信号中断，画面已停止更新",
+                self._on_alarm("warning", "视频信号中断，画面已停止更新；正在自动重连相机",
                                "video_stale")
         elif state == "stopped":
             self._set_lamp(self.lamp_cam, "相机", theme.IDLE)
             self._set_lamp(self.lamp_track, "跟踪", theme.IDLE)
 
     def _tick(self) -> None:
+        t0 = time.perf_counter()
+        self._ui_diag_snap_ms = 0.0
+        self._ui_diag_has_snap = False
+        try:
+            self._tick_body()
+        finally:
+            self._ui_diag_log_tick(t0)
+
+    def _ui_diag_log_tick(self, t0: float) -> None:
+        """界面刷新耗时诊断：记录 tick 间隔/耗时、快照更新与视频 set/paint。"""
+        if not self._ui_diag_enabled or self.engine is None:
+            return
+        try:
+            if self._ui_diag_fh is None:
+                d = Path("out") / "diag"
+                d.mkdir(parents=True, exist_ok=True)
+                p = d / f"ui_{self._ui_diag_stamp}.jsonl"
+                self._ui_diag_fh = open(p, "w", encoding="utf-8",
+                                        buffering=1)
+                self._ui_diag_path = p
+            now = time.perf_counter()
+            gap = None
+            if self._ui_last_tick0 is not None:
+                gap = (t0 - self._ui_last_tick0) * 1000.0
+            self._ui_last_tick0 = t0
+            view = getattr(self.live_page, "view_raw", None)
+            row = {
+                "wall": datetime.now().isoformat(timespec="milliseconds"),
+                "gap_ms": round(gap, 1) if gap is not None else None,
+                "tick_ms": round((now - t0) * 1000.0, 1),
+                "snap_ms": round(float(self._ui_diag_snap_ms or 0.0), 1),
+                "has_snap": bool(self._ui_diag_has_snap),
+                "set_ms": round(float(getattr(view, "last_set_ms", 0.0)
+                                      or 0.0), 1),
+                "paint_ms": round(float(getattr(view, "last_paint_ms", 0.0)
+                                        or 0.0), 1),
+            }
+            self._ui_diag_fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:                             # noqa: BLE001
+            pass
+
+    def _tick_body(self) -> None:
         self.sb_clock.setText(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         if self._studio_mode:
             self._refresh_studio_prod()
@@ -1919,7 +2002,10 @@ class MainWindow(QMainWindow):
         self._last_snap_ts = now
         self._set_stream_state("live")
         self._last_snap = snap
+        t_snap = time.perf_counter()
         self.live_page.set_snapshot(snap)
+        self._ui_diag_snap_ms = (time.perf_counter() - t_snap) * 1000.0
+        self._ui_diag_has_snap = True
         if (self.simplified_view is not None
                 and self._root_stack.currentWidget() is self.simplified_view):
             self.simplified_view.update_snapshot(snap)

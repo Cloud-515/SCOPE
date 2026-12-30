@@ -24,7 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from scope.marker_tool import (  # noqa: E402
-    FAMILIES, ToolBoard, ToolBoardMarker, build_board, family_info,
+    CROWN_PRESET_ORDER, CROWN_PRESETS, FAMILIES, ToolBoard,
+    ToolBoardMarker, build_board, crown_board_file, family_info,
     generate_board_marker, validate_board,
 )
 
@@ -51,11 +52,14 @@ def build_crown_board(family: str, bottom_across_flats_mm: float,
     beta = math.radians(facet_angle_deg)
     height = (r0 - r1) * math.tan(beta)
     radius = (r0 + r1) / 2.0
+    # facet_angle_deg 是斜面与水平面的夹角；generate_board_marker 的
+    # normal_tilt_deg 是标记法线相对水平面的倾角，二者互余（45° 时相等）。
+    normal_tilt = 90.0 - facet_angle_deg
     markers = []
     for i in range(6):
         data = generate_board_marker(
             bevel_start_id + i, bevel_edge_mm, radius, height / 2.0,
-            i * 60.0, 0.0, facet_angle_deg)
+            i * 60.0, 0.0, normal_tilt)
         markers.append(ToolBoardMarker(
             id=int(data["id"]), edge_mm=float(bevel_edge_mm),
             azimuth_deg=float(data["azimuthDeg"]), in_plane_deg=0.0,
@@ -100,25 +104,58 @@ def main() -> int:
     # ---- 六棱台帽（与 gen_markers --mode crown 的参数对应） ----
     ap.add_argument("--crown", action="store_true",
                     help="按六棱台帽生成 Board：6 个斜面 + 1 个顶码")
-    ap.add_argument("--bottom-across-flats-mm", type=float, default=65.5)
-    ap.add_argument("--top-across-flats-mm", type=float, default=40.0)
-    ap.add_argument("--facet-angle-deg", type=float, default=45.0,
-                    help="斜面角 β（10~75°）")
-    ap.add_argument("--bevel-edge-mm", type=float, default=12.0,
-                    help="斜面标记实测边长")
-    ap.add_argument("--top-edge-mm", type=float, default=23.0,
-                    help="顶码实测边长")
-    ap.add_argument("--bevel-start-id", type=int, default=1)
-    ap.add_argument("--top-id", type=int, default=0)
+    ap.add_argument("--crown-preset", choices=list(CROWN_PRESET_ORDER),
+                    default=None,
+                    help="按内置六棱台帽版本一键生成（45/52/60），"
+                         "默认输出到该版本约定的 Board 路径；"
+                         "显式传入的几何参数优先")
+    ap.add_argument("--bottom-across-flats-mm", type=float, default=None,
+                    help="帽底口对边（默认 65.5）")
+    ap.add_argument("--top-across-flats-mm", type=float, default=None,
+                    help="帽顶面对边（默认 40）")
+    ap.add_argument("--facet-angle-deg", type=float, default=None,
+                    help="斜面与水平面的夹角 β（10~75°，默认 45）；"
+                         "标记法线倾角自动取 90°-β")
+    ap.add_argument("--bevel-edge-mm", type=float, default=None,
+                    help="斜面标记实测边长（默认 12）")
+    ap.add_argument("--top-edge-mm", type=float, default=None,
+                    help="顶码实测边长（默认 23）")
+    ap.add_argument("--bevel-start-id", type=int, default=None,
+                    help="斜面起始 ID（默认 1）")
+    ap.add_argument("--top-id", type=int, default=None,
+                    help="顶码 ID（默认 0）")
     args = ap.parse_args()
+
+    preset = CROWN_PRESETS.get(args.crown_preset) if args.crown_preset else None
+    if preset is not None:
+        args.crown = True
+
+    def _pick(value, key, fallback):
+        if value is not None:
+            return value
+        if preset is not None:
+            return preset[key]
+        return fallback
 
     if args.crown:
         board = build_crown_board(
-            args.family, args.bottom_across_flats_mm,
-            args.top_across_flats_mm, args.facet_angle_deg,
-            args.bevel_edge_mm, args.top_edge_mm,
-            args.bevel_start_id, args.top_id)
-        board.name = str(args.name) if args.name != "工具环绕标记 Board"             else "六棱台帽标记 Board"
+            args.family,
+            float(_pick(args.bottom_across_flats_mm,
+                        "bottom_across_flats_mm", 65.5)),
+            float(_pick(args.top_across_flats_mm,
+                        "top_across_flats_mm", 40.0)),
+            float(_pick(args.facet_angle_deg, "facet_angle_deg", 45.0)),
+            float(_pick(args.bevel_edge_mm, "bevel_edge_mm", 12.0)),
+            float(_pick(args.top_edge_mm, "top_edge_mm", 23.0)),
+            int(_pick(args.bevel_start_id, "bevel_start_id", 1)),
+            int(_pick(args.top_id, "top_id", 0)))
+        if args.name != "工具环绕标记 Board":
+            board.name = str(args.name)
+        elif preset is not None:
+            board.name = (f"六棱台帽标记 Board ({preset['label']}, "
+                          f"{args.family})")
+        else:
+            board.name = "六棱台帽标记 Board"
     else:
         if args.radius_mm is None or args.z_mm is None:
             print("环形 Board 必须给 --radius-mm 和 --z-mm（或用 --crown）")
@@ -127,9 +164,12 @@ def main() -> int:
                             args.edge_mm, args.family, args.phi_deg,
                             args.normal_tilt_deg)
         board.name = str(args.name)
-    path = board.save(args.out or (
-        "config/tools/driver_crown_board.json" if args.crown
-        else "config/tools/driver_board.json"))
+    default_out = ("config/tools/driver_crown_board.json" if args.crown
+                   else "config/tools/driver_board.json")
+    if preset is not None:
+        default_out = (crown_board_file(args.crown_preset, args.family)
+                       or preset["board_file"])
+    path = board.save(args.out or default_out)
     print(f"已生成 {path}")
     print(f"  字典 {board.dictionary}，{len(board.markers)} 个标记，"
           f"半径 {board.radius_mm:g}mm")

@@ -285,6 +285,9 @@ class _ClipWriter:
                 stream.width, stream.height = w, h
                 stream.pix_fmt = "yuv420p"
                 stream.options = _codec_options(codec, self.cfg)
+                # 变帧率毫秒 PTS：编码器 time_base 必须同步为 1/1000；默认
+                # 1/fps 粒度太粗，PTS 舍入重复会让 MP4 mux 报 EINVAL(22)。
+                stream.codec_context.time_base = Fraction(1, 1000)
                 self._av = container
                 self._stream = stream
                 self.encoder = f"pyav/{codec}"

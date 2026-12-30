@@ -530,13 +530,15 @@ def crown_instructions(family: str, bottom_across_flats_mm: float,
         f"6. 顶码的下边缘朝 ID {bevel_start_id}；斜面码的上边缘朝顶面。",
         "",
         "Board 标定参考（以帽子底边为 z 起点）：",
-        f"  顶码 ID {top_id}: r=0, z=底边+{h:.2f} mm, θ=0, β=90, φ=0",
+        f"  顶码 ID {top_id}: r=0, z=底边+{h:.2f} mm, θ=0, "
+        "法线倾角=90°(β=90), φ=0",
     ]
     for i in range(6):
         lines.append(
             f"  斜面 ID {bevel_start_id + i}: r={(r0 + r1) / 2.0:.2f} mm, "
             f"z=底边+{h / 2.0:.2f} mm, θ={i * 60}, "
-            f"β={facet_angle_deg:g}, φ=0")
+            f"法线倾角={90.0 - facet_angle_deg:g}°(斜面角 β={facet_angle_deg:g}), "
+            "φ=0")
     lines += [
         "",
         "注意：",

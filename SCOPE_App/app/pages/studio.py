@@ -42,6 +42,14 @@ from ..widgets.common import ElidedLabel
 from ..widgets.region_canvas import RegionCanvas
 
 
+def _short_region_name(name: str, group_name: str) -> str:
+    """区域列表里组名已经单列，名称去掉重复的组名前缀。"""
+    prefix = f"{group_name} " if group_name else ""
+    if prefix and name.startswith(prefix):
+        return name[len(prefix):]
+    return name
+
+
 class StudioPage(QWidget):
     """配置台分页：框编辑 + 试跑 + 同步到主程序标定。"""
 
@@ -212,7 +220,7 @@ class StudioPage(QWidget):
         split.addWidget(right)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 0)
-        split.setSizes([880, 420])
+        split.setSizes([900, 360])
         root.addWidget(split, 1)
 
     @staticmethod
@@ -223,30 +231,39 @@ class StudioPage(QWidget):
         return f
 
     def _build_taskbar(self) -> QWidget:
-        """一行任务栏：参考源 / 参考帧 / 视角 / 试跑 / 编辑 / 提交。"""
-        bar = QFrame()
-        bar.setObjectName("StudioTaskBar")
-        h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 5, 10, 5)
-        h.setSpacing(6)
+        """自适应任务栏：宽窗口单行，窄窗口自动拆成两行。
 
-        title = QLabel("配置台")
-        title.setObjectName("StudioTitle")
-        h.addWidget(title)
-        h.addWidget(self._sep())
+        控件不写死在某一行的布局里，``_layout_taskbar`` 按当前宽度重排；
+        这样默认窗口能省回一行高度，缩窄时也不会出现控件互相压字。
+        """
+        self._taskbar = QFrame()
+        self._taskbar.setObjectName("StudioTaskBar")
+        v = QVBoxLayout(self._taskbar)
+        v.setContentsMargins(10, 5, 10, 5)
+        v.setSpacing(5)
+
+        self._taskbar_row1_host = QWidget(self._taskbar)
+        self._taskbar_row1 = QHBoxLayout(self._taskbar_row1_host)
+        self._taskbar_row1.setContentsMargins(0, 0, 0, 0)
+        self._taskbar_row1.setSpacing(6)
+        self._taskbar_row2_host = QWidget(self._taskbar)
+        self._taskbar_row2 = QHBoxLayout(self._taskbar_row2_host)
+        self._taskbar_row2.setContentsMargins(0, 0, 0, 0)
+        self._taskbar_row2.setSpacing(6)
+        v.addWidget(self._taskbar_row1_host)
+        v.addWidget(self._taskbar_row2_host)
 
         self.btn_source = QPushButton("参考源")
         self.btn_source.setObjectName("StudioSource")
         self.btn_source.setProperty("role", "tool")
-        self.btn_source.setMinimumWidth(205)
+        self.btn_source.setFixedWidth(205)
         self.btn_source.setToolTip("打开视频，或打开工位页抓拍的参考帧图片")
         source_menu = QMenu(self.btn_source)
         source_menu.addAction("打开视频…", self._choose_video)
         source_menu.addAction("打开参考帧图片…", self._choose_reference_image)
         self.btn_source.setMenu(source_menu)
-        h.addWidget(self.btn_source)
 
-        h.addWidget(QLabel("参考帧"))
+        self._taskbar_ref_label = QLabel("参考帧")
         self.spin_ref = QDoubleSpinBox()
         self.spin_ref.setRange(0.0, 99999.0)
         self.spin_ref.setDecimals(2)
@@ -254,60 +271,41 @@ class StudioPage(QWidget):
         self.spin_ref.setValue(float(self.cfg.reference_time))
         self.spin_ref.setSuffix(" s")
         self.spin_ref.setFixedWidth(78)
-        h.addWidget(self.spin_ref)
         self.btn_frame = QPushButton("取帧")
         self.btn_frame.setProperty("role", "tool")
         self.btn_frame.clicked.connect(self._reload_reference)
-        h.addWidget(self.btn_frame)
-
-        h.addWidget(self._sep())
-        h.addWidget(QLabel("视角"))
+        self._taskbar_sep_ref = self._sep()
+        self._taskbar_view_label = QLabel("视角")
         self.cb_calib_view = QComboBox()
         self.cb_calib_view.setMinimumWidth(118)
         self.cb_calib_view.setToolTip(
             "选择要同步到标定的视角；切换后若该视角有抓拍参考帧，会自动载入。")
         self.cb_calib_view.currentIndexChanged.connect(self._on_calib_view_changed)
-        h.addWidget(self.cb_calib_view)
+        self._taskbar_sep_view = self._sep()
 
-        h.addWidget(self._sep())
         self.btn_run = QPushButton("试跑")
         self.btn_run.setProperty("role", "tryrun")
         self.btn_run.setToolTip("用顶栏选中的生产配方在本页试跑，不影响生产检测")
         self.btn_run.clicked.connect(self._start_run)
-        h.addWidget(self.btn_run)
         self.btn_pause = QPushButton("暂停")
         self.btn_pause.setProperty("role", "tool")
         self.btn_pause.setEnabled(False)
         self.btn_pause.clicked.connect(lambda: self._pause_run(True))
-        h.addWidget(self.btn_pause)
         self.btn_stop_run = QPushButton("停止")
         self.btn_stop_run.setProperty("role", "tool")
         self.btn_stop_run.setEnabled(False)
         self.btn_stop_run.clicked.connect(self._stop_run)
-        h.addWidget(self.btn_stop_run)
-
-        h.addWidget(self._sep())
         self.btn_undo = QPushButton("撤销")
         self.btn_undo.setProperty("role", "tool")
         self.btn_undo.clicked.connect(self._undo)
-        h.addWidget(self.btn_undo)
         self.btn_redo = QPushButton("重做")
         self.btn_redo.setProperty("role", "tool")
         self.btn_redo.clicked.connect(self._redo)
-        h.addWidget(self.btn_redo)
-        self.chk_auto_sync = QCheckBox("自动同步")
-        self.chk_auto_sync.setChecked(False)
-        self.chk_auto_sync.setToolTip(
-            "勾选后，框改动会自动写入标定；检测运行中不会自动重启，"
-            "只提示待同步，需要手动确认。")
 
-        h.addStretch(1)
-        h.addWidget(self.chk_auto_sync)
-        self.btn_sync = QPushButton("同步到主程序标定")
+        self.btn_sync = QPushButton("同步标定")
         self.btn_sync.setProperty("role", "primary")
         self.btn_sync.setToolTip("把本页的框写回主程序标定，必要时重启检测")
         self.btn_sync.clicked.connect(lambda: self._sync_to_calib(manual=True))
-        h.addWidget(self.btn_sync)
 
         self.btn_more = QPushButton("更多 ▾")
         self.btn_more.setObjectName("StudioMore")
@@ -321,13 +319,71 @@ class StudioPage(QWidget):
         more_menu.addAction("运行前检查", self._run_preflight)
         more_menu.addAction("高级实验台…", self._open_full_studio)
         self.btn_more.setMenu(more_menu)
-        h.addWidget(self.btn_more)
 
+        self._taskbar_compact = False
+        self._layout_taskbar(False)
+        self._taskbar_single_min = (
+            self._taskbar_row1.minimumSize().width() + 20)
+        self._apply_taskbar_compact()
         self._update_source_button()
-        return bar
+        return self._taskbar
+
+    def _layout_taskbar(self, compact: bool) -> None:
+        rows = (self._taskbar_row1, self._taskbar_row2)
+        for row in rows:
+            while row.count():
+                item = row.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.setParent(self._taskbar)
+        r1, r2 = self._taskbar_row1, self._taskbar_row2
+        r1.addWidget(self.btn_source)
+        r1.addWidget(self._taskbar_ref_label)
+        r1.addWidget(self.spin_ref)
+        r1.addWidget(self.btn_frame)
+        if compact:
+            r1.addWidget(self._taskbar_sep_ref)
+            r1.addWidget(self._taskbar_view_label)
+            r1.addWidget(self.cb_calib_view)
+            r1.addStretch(1)
+            r2.addWidget(self.btn_run)
+            r2.addWidget(self.btn_pause)
+            r2.addWidget(self.btn_stop_run)
+            r2.addWidget(self._taskbar_sep_view)
+            r2.addWidget(self.btn_undo)
+            r2.addWidget(self.btn_redo)
+            r2.addStretch(1)
+            self._taskbar_row2_host.show()
+        else:
+            r1.addWidget(self._taskbar_sep_ref)
+            r1.addWidget(self._taskbar_view_label)
+            r1.addWidget(self.cb_calib_view)
+            r1.addWidget(self._taskbar_sep_view)
+            r1.addWidget(self.btn_run)
+            r1.addWidget(self.btn_pause)
+            r1.addWidget(self.btn_stop_run)
+            r1.addWidget(self.btn_undo)
+            r1.addWidget(self.btn_redo)
+            r1.addStretch(1)
+            self._taskbar_row2_host.hide()
+        target = r2 if compact else r1
+        target.addWidget(self.btn_sync)
+        target.addWidget(self.btn_more)
+        self._taskbar_compact = compact
+
+    def _apply_taskbar_compact(self) -> None:
+        if not hasattr(self, "_taskbar_single_min"):
+            return
+        compact = self.width() < self._taskbar_single_min + 8
+        if compact != self._taskbar_compact:
+            self._layout_taskbar(compact)
+
+    def resizeEvent(self, event) -> None:             # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._apply_taskbar_compact()
 
     def _build_context_strip(self) -> QWidget:
-        """只读上下文条：参考帧信息 / 试跑配方 / 自动保存与临时状态。"""
+        """只读上下文条：分辨率 / 试跑配方 / 自动同步与保存状态。"""
         bar = QFrame()
         bar.setObjectName("StudioContextBar")
         bar.setFixedHeight(28)
@@ -346,6 +402,12 @@ class StudioPage(QWidget):
         h.addWidget(self.lbl_run_mode)
         h.addStretch(1)
 
+        self.chk_auto_sync = QCheckBox("自动同步")
+        self.chk_auto_sync.setChecked(False)
+        self.chk_auto_sync.setToolTip(
+            "勾选后，框改动会自动写入标定；检测运行中不会自动重启，"
+            "只提示待同步，需要手动确认。")
+        h.addWidget(self.chk_auto_sync)
         self.lbl_status = ElidedLabel("自动保存已开启")
         self.lbl_status.setProperty("role", "dim")
         self.lbl_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -431,7 +493,7 @@ class StudioPage(QWidget):
             "拖框体=移动，拖手柄=缩放，空白拖=新建，点黄色虚线=选中作业区。\n"
             "Ctrl/Alt+拖=画作业区/排除区；滚轮缩放；中键平移；双击=放大。\n\n"
             "改框后自动保存到 studio.json；要让生产检测用上新框，"
-            "点「同步到主程序标定」。")
+            "点「同步标定」。")
 
     def _run_preflight(self) -> None:
         fn = getattr(self.main, "run_preflight", None)
@@ -463,15 +525,6 @@ class StudioPage(QWidget):
         self.btn_work.clicked.connect(self._select_work_area)
         row.addWidget(self.btn_work)
         row.addStretch(1)
-        more = QToolButton()
-        more.setText("…")
-        more.setAutoRaise(True)
-        more.setPopupMode(QToolButton.InstantPopup)
-        more.setToolTip("列表操作")
-        menu = QMenu(more)
-        menu.addAction("刷新列表", self._refresh_region_tree)
-        more.setMenu(menu)
-        row.addWidget(more)
         v.addLayout(row)
 
         self.tree = QTreeWidget()
@@ -481,14 +534,14 @@ class StudioPage(QWidget):
         self.tree.setUniformRowHeights(True)
         self.tree.setSelectionMode(QTreeWidget.SingleSelection)
         header = self.tree.header()
-        header.setMinimumSectionSize(30)
+        header.setMinimumSectionSize(28)
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.Interactive)
         for i in range(1, 6):
             header.setSectionResizeMode(i, QHeaderView.Fixed)
-        self.tree.setColumnWidth(1, 48)
+        self.tree.setColumnWidth(1, 44)
         for i in range(2, 6):
-            self.tree.setColumnWidth(i, 48)
+            self.tree.setColumnWidth(i, 44)
         self.tree.itemSelectionChanged.connect(self._on_tree_selection)
         self.tree.itemDoubleClicked.connect(lambda *_: self._zoom_selected())
         self.tree.installEventFilter(self)
@@ -561,14 +614,12 @@ class StudioPage(QWidget):
             if frame is None:
                 self._reference_bgr = None
                 self.canvas.set_reference_frame(None)
-                self.lbl_video.setText("参考帧未加载 · 图片打不开")
+                self.lbl_video.setText("未加载 · 图片打不开")
                 self._status(f"打不开参考帧图片：{image_path}")
                 return
             self._reference_bgr = frame
             self.canvas.set_reference_frame(frame)
-            self.lbl_video.setText(
-                f"{Path(image_path).name} · 图片 · "
-                f"{frame.shape[1]}×{frame.shape[0]}")
+            self.lbl_video.setText(f"{frame.shape[1]}×{frame.shape[0]}")
             self._update_source_button()
             return
         path = self._video_path()
@@ -576,7 +627,7 @@ class StudioPage(QWidget):
         if not cap.isOpened():
             self._reference_bgr = None
             self.canvas.set_reference_frame(None)
-            self.lbl_video.setText("参考帧未加载 · 视频打不开")
+            self.lbl_video.setText("未加载 · 视频打不开")
             self._status(f"打不开视频：{path}")
             return
         cap.set(cv2.CAP_PROP_POS_MSEC, float(self.cfg.reference_time) * 1000.0)
@@ -585,14 +636,12 @@ class StudioPage(QWidget):
         if not ok:
             self._reference_bgr = None
             self.canvas.set_reference_frame(None)
-            self.lbl_video.setText("参考帧未加载 · 读取失败")
+            self.lbl_video.setText("未加载 · 读取失败")
             self._status("取帧失败：读不到该时刻的画面")
             return
         self._reference_bgr = frame
         self.canvas.set_reference_frame(frame)
-        self.lbl_video.setText(
-            f"{Path(path).name} · {self.cfg.reference_time:.2f}s · "
-            f"{frame.shape[1]}×{frame.shape[0]}")
+        self.lbl_video.setText(f"{frame.shape[1]}×{frame.shape[0]}")
         self._update_source_button()
         self.spin_ref.blockSignals(True)
         self.spin_ref.setValue(float(self.cfg.reference_time))
@@ -604,9 +653,13 @@ class StudioPage(QWidget):
         image = str(getattr(self.cfg, "reference_image", "") or "")
         path = image or self._video_path()
         name = Path(path).name or "未选择"
-        if len(name) > 22:
-            name = name[:10] + "…" + name[-9:]
-        self.btn_source.setText(f"参考源：{name}  ▾")
+        # 按钮宽度固定，长文件名按实际字体宽度省略，避免把文字挤到相邻控件上。
+        fm = self.btn_source.fontMetrics()
+        prefix, suffix = "参考源：", "  ▾"
+        budget = max(40, 205 - 22 - fm.horizontalAdvance(prefix)
+                     - fm.horizontalAdvance(suffix))
+        shown = fm.elidedText(name, Qt.ElideMiddle, budget)
+        self.btn_source.setText(f"{prefix}{shown}{suffix}")
         self.btn_source.setToolTip(path)
 
     def _choose_video(self) -> None:
@@ -665,7 +718,8 @@ class StudioPage(QWidget):
         for r in self.cfg.regions:
             g = self.cfg.groups.get(r.group)
             x, y, w, h = r.bbox()
-            item = QTreeWidgetItem([r.name, g.name if g else r.group,
+            gname = g.name if g else r.group
+            item = QTreeWidgetItem([_short_region_name(r.name, gname), gname,
                                     f"{x:.0f}", f"{y:.0f}", f"{w:.0f}", f"{h:.0f}"])
             item.setData(0, Qt.UserRole, r.id)
             item.setToolTip(0, f"{r.id} · {r.name}")
@@ -723,7 +777,7 @@ class StudioPage(QWidget):
             return
         g = self.cfg.groups.get(region.group)
         x, y, w, h = region.bbox()
-        item.setText(0, region.name)
+        item.setText(0, _short_region_name(region.name, g.name if g else region.group))
         item.setText(1, g.name if g else region.group)
         item.setText(2, f"{x:.0f}")
         item.setText(3, f"{y:.0f}")
@@ -986,7 +1040,7 @@ class StudioPage(QWidget):
             return
         ans = QMessageBox.question(
             self, "删除区域",
-            f"删除「{region.name}」？\n\n注意：主程序标定里已有的 ROI 不会自动删除，"
+            f"删除「{region.name}」？\n\n注意：主程序标定里已有的检测区域不会自动删除，"
             "同步时会报告“未找到对应区域”。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
@@ -1165,7 +1219,7 @@ class StudioPage(QWidget):
             if not manual:
                 if not self._pending_sync:
                     self._pending_sync = True
-                    self.btn_sync.setText("同步到主程序标定 *")
+                    self.btn_sync.setText("同步标定 *")
                 self._status(
                     f"框是在视角 {self._geometry_view} 下编辑的；"
                     f"未自动同步到 {camera_id}，请手动确认")
@@ -1182,8 +1236,8 @@ class StudioPage(QWidget):
             # 自动同步绝不替你重启产线：只挂起，等操作员手动确认
             if not self._pending_sync:
                 self._pending_sync = True
-                self.btn_sync.setText("同步到主程序标定 *")
-                self._status("检测运行中：框改动待同步，点「同步到主程序标定」确认应用")
+                self.btn_sync.setText("同步标定 *")
+                self._status("检测运行中：框改动待同步，点「同步标定」确认应用")
             return
         if manual:
             lines = [
@@ -1229,7 +1283,7 @@ class StudioPage(QWidget):
                               start=was_running)
             self.store.mark_clean()
             self._pending_sync = False
-            self.btn_sync.setText("同步到主程序标定")
+            self.btn_sync.setText("同步标定")
             msg = f"已同步到标定 {calib.id}：{report.summary()}"
             self._status(msg)
             detail = "\n".join([f"• {w}" for w in report.warnings]
@@ -1262,7 +1316,7 @@ class StudioPage(QWidget):
         if self._reference_bgr is not None:
             self.canvas.set_reference_frame(self._reference_bgr)
         else:
-            self._status("参考帧未加载，ROI 编辑不可用；生产试跑仍可运行")
+            self._status("参考帧未加载，检测区域编辑不可用；生产试跑仍可运行")
 
         station = getattr(main, "station", None)
         recipe = getattr(main, "recipe", None)
@@ -1430,7 +1484,7 @@ class StudioPage(QWidget):
             return
         try:
             subprocess.Popen(cmd, cwd=str(self.workspace))
-            self._status("已打开独立配置台（ROI/积木实验；检测参数要在主程序「配方」页改，"
+            self._status("已打开独立配置台（检测区域/积木实验；检测参数要在主程序「配方」页改，"
                          "框可同步到标定后才用于生产）")
         except Exception as exc:                       # noqa: BLE001
             QMessageBox.critical(self, "打开完整配置台", str(exc))

@@ -146,6 +146,11 @@ QFrame#SummaryAccent {{ border: none; }}
 QLabel#CardTitle {{ color: {TEXT}; font-size: 14px; font-weight: 600; padding: 7px 10px; }}
 QLabel#CardHint {{ color: {DIM}; font-size: 11px; padding: 0 10px 6px 10px; }}
 QFrame#CardHead {{ border-bottom: 1px solid {LINE}; }}
+QFrame#HintBanner {{
+    background: {PANEL2}; border: 1px solid {LINE};
+    border-left: 3px solid {ACCENT}; border-radius: 6px;
+}}
+QFrame#HintBanner QLabel {{ background: transparent; }}
 QFrame#HLine {{ background: {LINE}; max-height: 1px; border: none; }}
 QFrame#MetricSep {{ background: {LINE}; border: none; }}
 

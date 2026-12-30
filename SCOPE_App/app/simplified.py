@@ -86,7 +86,7 @@ class SimpleStepRow(QFrame):
         if not view.enabled:
             text, role, color = "停用", "skip", theme.IDLE
         elif view.tolerated:
-            text, role, color = "容差", "warn", theme.WARN
+            text, role, color = "延后完成", "warn", theme.WARN
         elif view.late:
             text, role, color = "补做", "late", theme.WARN
         else:

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame,
-                               QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QSizePolicy, QSplitter, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QGridLayout, QHBoxLayout, QLabel, QMenu,
+                               QPushButton, QSizePolicy, QSplitter,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import theme
 from ..widgets.common import Card
@@ -76,13 +77,35 @@ class LivePage(QWidget):
             h.addWidget(btn)
         h.addSpacing(14)
 
-        self.overlay_boxes: dict[str, QCheckBox] = {}
+        self.btn_overlays = QPushButton("叠加图层 ▾")
+        self.btn_overlays.setProperty("role", "tool")
+        self.btn_overlays.setToolTip("控制画面上显示的辅助信息")
+        overlay_menu = QMenu(self.btn_overlays)
+        self.overlay_actions: dict[str, QAction] = {}
         for key, label in OVERLAYS:
-            box = QCheckBox(label)
-            box.setChecked(True)
-            box.stateChanged.connect(self._emit_overlays)
-            self.overlay_boxes[key] = box
-            h.addWidget(box)
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(True)
+            act.toggled.connect(self._emit_overlays)
+            overlay_menu.addAction(act)
+            self.overlay_actions[key] = act
+        self.btn_overlays.setMenu(overlay_menu)
+        h.addWidget(self.btn_overlays)
+
+        self.btn_show_status = QPushButton("状态面板")
+        self.btn_show_status.setProperty("role", "tool")
+        self.btn_show_status.setCheckable(True)
+        self.btn_show_status.setChecked(True)
+        self.btn_show_status.setToolTip("显示 / 隐藏左侧状态面板，给画布留更多空间")
+        self.btn_show_status.toggled.connect(lambda v: self.status.setVisible(v))
+        h.addWidget(self.btn_show_status)
+        self.btn_show_steps = QPushButton("工步面板")
+        self.btn_show_steps.setProperty("role", "tool")
+        self.btn_show_steps.setCheckable(True)
+        self.btn_show_steps.setChecked(True)
+        self.btn_show_steps.setToolTip("显示 / 隐藏右侧工步清单，给画布留更多空间")
+        self.btn_show_steps.toggled.connect(lambda v: self.steps.setVisible(v))
+        h.addWidget(self.btn_show_steps)
 
         h.addStretch(1)
         self.loop_box = QCheckBox("循环播放")
@@ -98,11 +121,11 @@ class LivePage(QWidget):
         h.addWidget(self.btn_next_cycle)
         return bar
 
-    def _emit_overlays(self) -> None:
+    def _emit_overlays(self, *_args) -> None:
         self.overlayChanged.emit(self.overlay_flags())
 
     def overlay_flags(self) -> dict:
-        return {key: box.isChecked() for key, box in self.overlay_boxes.items()}
+        return {key: act.isChecked() for key, act in self.overlay_actions.items()}
 
     # ------------------------------------------------------------ 中央
     def _build_center(self) -> QWidget:
@@ -117,6 +140,7 @@ class LivePage(QWidget):
         v.addWidget(self.view_stack, 1)
 
         self.timeline_card = Card("信号时间轴")
+        self.timeline_card.add_collapse_button(True)
         self.timeline = SignalTimeline()
         self.cb_timeline = QComboBox()
         for label, seconds in (("30s", 30), ("60s", 60), ("120s", 120)):
@@ -221,12 +245,19 @@ class LivePage(QWidget):
     def _set_video_controls_enabled(self, enabled: bool) -> None:
         for btn in self.view_group.buttons():
             btn.setEnabled(enabled)
-        for box in self.overlay_boxes.values():
-            box.setEnabled(enabled)
+        for act in self.overlay_actions.values():
+            act.setEnabled(enabled)
+        self.btn_overlays.setEnabled(enabled)
         self.loop_box.setEnabled(enabled)
 
+    def set_station_source(self, station_source: str = "") -> None:
+        """只更新引导页上的“工位当前配置的视频源”，不切换显示页面。"""
+        if hasattr(self, "empty_source_label"):
+            self.empty_source_label.setText(
+                f"工位当前配置的视频源：{station_source or '—'}")
+
     def show_empty_state(self, station_source: str = "") -> None:
-        self.empty_source_label.setText(f"工位当前配置的视频源：{station_source or '—'}")
+        self.set_station_source(station_source)
         self.view_stack.setCurrentIndex(0)
         if hasattr(self, "views_stack"):
             self.views_stack.setCurrentIndex(0)
@@ -253,7 +284,7 @@ class LivePage(QWidget):
         elif state == "paused":
             note, color, age = "已暂停", "#FFC857", None
         elif state == "stale":
-            note, color, age = "信号中断", "#FF6B6B", age_s
+            note, color, age = "信号中断 · 自动重连中", "#FF6B6B", age_s
         elif state == "stopped":
             note, color, age = "已停止", "#C9D6E3", age_s
         else:
@@ -357,12 +388,12 @@ class LivePage(QWidget):
         self.view_rect.setVisible(view in ("stable", "both"))
 
     def set_overlays(self, flags: dict) -> None:
-        """设置页/配置文件改动后同步叠加复选框，且不再触发一轮信号。"""
-        for key, box in self.overlay_boxes.items():
+        """设置页/配置文件改动后同步叠加开关，且不再触发一轮信号。"""
+        for key, act in self.overlay_actions.items():
             if key in flags:
-                box.blockSignals(True)
-                box.setChecked(bool(flags[key]))
-                box.blockSignals(False)
+                act.blockSignals(True)
+                act.setChecked(bool(flags[key]))
+                act.blockSignals(False)
 
     def set_recipe(self, recipe) -> None:
         self.steps.set_recipe(recipe)

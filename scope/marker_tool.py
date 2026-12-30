@@ -10,8 +10,9 @@ C# 调试台与 SCOPE 可以共用同一份 ``camera.json`` 与 ``toolboard.json
   正面平行时 ``R ≈ diag(1, -1, -1)``；
 - ``single``：尖端 = 标记局部 ``(0, 0, -tip_offset_mm)``，正值沿标记 -Z
   （屏幕背面 / 工具内部，朝尖端）；
-- ``board``：工具原点 = 底部中心，+Z 沿机身向上，+X 指向 0 号标记，
-  尖端就是原点 ``t``（忽略 tip_offset_mm）。
+- ``board``：Board 原点 = 帽底边/工具底部参考中心，+Z 沿机身向上，
+  +X 指向 0 号标记；尖端 = 原点沿 -Z 偏移 ``tip_offset_mm``
+  （0 表示原点就是尖端；电批六棱台帽填帽底边到批头尖的向下距离）。
 
 本模块只做“图像 → 尖端/位姿”，不依赖 SCOPE 的 ROI/检测器；调用方负责
 把尖端从原始帧坐标映射到矫正图坐标。
@@ -49,6 +50,77 @@ FAMILIES = {
     },
 }
 DEFAULT_FAMILY = "aruco4x4_50"
+
+# 六棱台帽标准版（与 tools/gen_crown_stl.py 的默认输出及
+# out/crown_stl/*_stickers.txt 一一对应）。配置台“六棱台帽”下拉框、
+# tools/gen_tool_board.py --crown-preset、tools/marker_replay.py --crown
+# 共用这一份参数，保证三种规格都能作为独立选项生成/识别。
+# 帽子的几何与标记家族相互独立：同一顶帽子可以用 ArUco 4x4_50 或
+# AprilTag 36h11 等任一已打印的家族，对应各自的 Board 文件。
+def _crown_board_path(deg: str, family: str) -> str:
+    if family == DEFAULT_FAMILY:
+        return f"config/tools/driver_crown_board_{deg}deg.json"
+    return f"config/tools/driver_crown_board_{deg}deg_{family}.json"
+
+
+CROWN_PRESETS = {
+    "45": {
+        "label": "45°（侧码 12mm / 顶码 23mm）",
+        "family": DEFAULT_FAMILY,
+        "bottom_across_flats_mm": 65.5,
+        "top_across_flats_mm": 40.0,
+        "facet_angle_deg": 45.0,
+        "bevel_edge_mm": 12.0,
+        "top_edge_mm": 23.0,
+        "bevel_start_id": 1,
+        "top_id": 0,
+        "board_files": {fam: _crown_board_path("45", fam)
+                        for fam in FAMILIES},
+        "stl_file": "out/crown_stl/crown_65.5x40_45deg.stl",
+    },
+    "52": {
+        "label": "52°（侧码 14.5mm / 顶码 23mm）",
+        "family": DEFAULT_FAMILY,
+        "bottom_across_flats_mm": 65.5,
+        "top_across_flats_mm": 40.0,
+        "facet_angle_deg": 52.0,
+        "bevel_edge_mm": 14.5,
+        "top_edge_mm": 23.0,
+        "bevel_start_id": 1,
+        "top_id": 0,
+        "board_files": {fam: _crown_board_path("52", fam)
+                        for fam in FAMILIES},
+        "stl_file": "out/crown_stl/crown_65.5x40_52deg.stl",
+    },
+    "60": {
+        "label": "60°（侧码 19mm / 顶码 23mm）",
+        "family": DEFAULT_FAMILY,
+        "bottom_across_flats_mm": 65.5,
+        "top_across_flats_mm": 40.0,
+        "facet_angle_deg": 60.0,
+        "bevel_edge_mm": 19.0,
+        "top_edge_mm": 23.0,
+        "bevel_start_id": 1,
+        "top_id": 0,
+        "board_files": {fam: _crown_board_path("60", fam)
+                        for fam in FAMILIES},
+        "stl_file": "out/crown_stl/crown_65.5x40_60deg.stl",
+    },
+}
+for _preset in CROWN_PRESETS.values():
+    # 兼容旧调用：board_file 默认指向 ArUco 4x4_50 版本
+    _preset["board_file"] = _preset["board_files"][DEFAULT_FAMILY]
+CROWN_PRESET_ORDER = ("45", "52", "60")
+
+
+def crown_board_file(key: str, family: str | None = "aruco4x4_50") -> str:
+    """返回某一帽版本在指定标记家族下的 Board 文件路径；没有则返回空串。"""
+    preset = CROWN_PRESETS.get(str(key)) or CROWN_PRESETS["45"]
+    fam = family_key(family or DEFAULT_FAMILY)
+    files = preset.get("board_files") or {}
+    if fam in files:
+        return str(files[fam])
+    return str(preset.get("board_file") or "") if fam == DEFAULT_FAMILY else ""
 
 _DICT_CONST = {
     "DICT_4X4_50": "DICT_4X4_50",
@@ -1521,9 +1593,17 @@ def _detector_parameters(relaxed: bool = False):
 class _ArucoBackend:
     """OpenCV 4.7+ 的 ArucoDetector，4.6 回退到旧 detectMarkers。"""
 
-    def __init__(self, dictionary, relaxed: bool = False) -> None:
+    def __init__(self, dictionary, relaxed: bool = False,
+                 min_perimeter_rate: float | None = None) -> None:
         self.dictionary = dictionary
         self.params = _detector_parameters(relaxed)
+        if min_perimeter_rate is not None:
+            # 让 ROI / 降采样搜索能按“输入图最大边”重新标定最小周长，
+            # 否则全图用的 0.01 在小 ROI 里只相当于几像素，噪声轮廓
+            # 会成批进入候选，单帧耗时从几毫秒涨到几百毫秒。
+            self.params.minMarkerPerimeterRate = max(
+                float(self.params.minMarkerPerimeterRate),
+                float(min_perimeter_rate))
         self._detector = None
         if hasattr(cv2.aruco, "ArucoDetector"):
             try:
@@ -1562,6 +1642,7 @@ _DEFAULTS = {
     # ---- 分级调度：真实 1080p 全图检测 30ms+，不能每帧全图 ----
     "roi_margin_px": 80.0,     # 锁定后搜索框在标记外扩的余量
     "roi_min_px": 240,         # 搜索框最小边长
+    "roi_max_px": 560,         # 搜索框最大边长（限制多码并集膨胀，防 ROI 变全图）
     "roi_miss_limit": 2,       # ROI 连续丢失多少帧后转全图搜索
     "search_scale": 0.4,       # 未锁定时全图搜索降采样倍率（小标记自动退全分辨率）
     "search_stride": 5,        # 未锁定时每 N 帧做一次全图搜索
@@ -1583,6 +1664,8 @@ _DEFAULTS = {
     "fallback_detector": True,  # 主检测器漏检时用放宽参数再跑一次
     "optical_flow": True,       # 解码失败时用 LK 跟踪角点（TRACKING）
     "zoom_retry": True,         # 在上一帧位置附近放大重试
+    "heavy_retry_s": 0.5,       # 放宽检测/放大重试的最小间隔（秒），避免每帧叠加
+    "frame_budget_ms": 30.0,    # 单帧标记定位预算；超出后本帧不再做其它重试
     "hold_seconds": 0.3,        # 短时保持上限（秒）
     "board_min_markers": 2,     # Board 至少需要几个标记
     "board_confirm_hits": 2,    # Board 标记需要连续命中几帧才纳入（0=关闭）
@@ -1667,6 +1750,8 @@ class MarkerToolLocalizer:
         self.apply_to = set(_as_list(raw.get("apply_to")))
         self.roi_margin_px = float(raw.get("roi_margin_px") or 80.0)
         self.roi_min_px = max(64, int(raw.get("roi_min_px") or 240))
+        self.roi_max_px = max(self.roi_min_px,
+                              int(raw.get("roi_max_px") or 560))
         self.roi_miss_limit = max(1, int(raw.get("roi_miss_limit") or 2))
         self.search_scale = float(raw.get("search_scale") or 0.5)
         self.search_stride = max(1, int(raw.get("search_stride") or 3))
@@ -1698,6 +1783,12 @@ class MarkerToolLocalizer:
         self.optical_flow = (_as_bool(raw.get("optical_flow"), True)
                              and self.pose_mode != "board")
         self.zoom_retry = _as_bool(raw.get("zoom_retry"), True)
+        self.heavy_retry_s = max(
+            0.0, float(raw.get("heavy_retry_s")
+                       if raw.get("heavy_retry_s") is not None else 0.5))
+        self.frame_budget_ms = max(
+            5.0, float(raw.get("frame_budget_ms")
+                       if raw.get("frame_budget_ms") is not None else 30.0))
         self.hold_seconds = max(0.0, float(raw.get("hold_seconds") or 0.3))
         self.board_min_markers = max(2, int(raw.get("board_min_markers") or 2))
         self.board_confirm_hits = max(
@@ -1797,7 +1888,9 @@ class MarkerToolLocalizer:
         self._roi_miss = 0
         self._last_search_idx = -10 ** 9
         self._search_alt = 0
+        self._last_heavy_t = -1e9
         self._did_search = False          # 本帧是否真的跑了检测（决定是否做画面诊断）
+        self._diag: dict = {}             # 最近一次 locate 的搜索路径（故障诊断用）
         self._last_search_gray = None
         self._diag_cache: dict = {}
         self._last_diag_idx = -10 ** 9
@@ -1853,6 +1946,7 @@ class MarkerToolLocalizer:
         self._roi_miss = 0
         self._last_search_idx = -10 ** 9
         self._search_alt = 0
+        self._last_heavy_t = -1e9
         self._did_search = False
         self._last_search_gray = None
         self._diag_cache = {}
@@ -1934,6 +2028,9 @@ class MarkerToolLocalizer:
     def locate(self, bgr: np.ndarray, frame_idx: int = 0) -> MarkerLocalization:
         self._frame_idx = int(frame_idx)
         self._last_reason_extra = ""
+        self._diag = {"roi": False, "full": False, "zoom": False,
+                      "fallback": False, "scale": None, "box_px": None,
+                      "full_ms": None, "refine_ms": None, "refine_n": None}
         if not self.enabled:
             return MarkerLocalization(state="off", reason=self._disabled_reason)
         if bgr is None or getattr(bgr, "size", 0) == 0:
@@ -1992,8 +2089,7 @@ class MarkerToolLocalizer:
         # ---- 多帧稳定输出：稳定时用中值/四元数平均后的位姿
         stable = None
         if self._stabilizer is not None:
-            local = ((0.0, 0.0, -self.tip_offset_mm)
-                     if self.pose_mode != "board" else (0.0, 0.0, 0.0))
+            local = (0.0, 0.0, -self.tip_offset_mm)
             sample = PoseSample(
                 rvec=np.asarray(pose.rvec, np.float64),
                 tvec=np.asarray(pose.tvec, np.float64),
@@ -2155,8 +2251,10 @@ class MarkerToolLocalizer:
             return 0.0
         return _confidence(self._last_pose, self.min_edge_px)
 
-    def _detect(self, gray: np.ndarray, backend=None) -> list:
-        backend = backend or self._backend
+    def _detect(self, gray: np.ndarray, backend=None,
+                min_edge_px: float | None = None) -> list:
+        backend = backend or self._backend_for(
+            gray, relaxed=False, min_edge_px=min_edge_px)
         try:
             corners, ids, _ = backend.detect(gray)
             self._last_error = ""
@@ -2170,13 +2268,55 @@ class MarkerToolLocalizer:
             out.append(_marker_from_corners(int(mid), quad, False))
         return out
 
+    def _min_edge_input(self) -> float:
+        """检测输入图坐标系下的最小标记边长（与 min_edge_px 判定一致）。"""
+        return max(4.0, float(self.min_edge_px)) * float(self.input_scale)
+
+    def _backend_for(self, gray: np.ndarray, *, relaxed: bool = False,
+                     min_edge_px: float | None = None):
+        """按输入图最大边动态换算 minMarkerPerimeterRate 的检测器。
+
+        OpenCV 的 minMarkerPerimeterRate 是相对**当前输入图**最大边；
+        直接沿用全图参数去跑 480px ROI 时，0.01 只相当于约 4.8px 周长，
+        大片噪声轮廓都会进入多边形筛选/解码，实测 480px ROI 单帧可到
+        300~400ms。这里按“标记最小边长 × 4 × 0.75 容差”反推阈值，
+        只保留有机会通过 min_edge_px 判定的候选。
+        """
+        if min_edge_px is None:
+            return self._fallback if relaxed else self._backend
+        max_dim = max(int(gray.shape[0]), int(gray.shape[1]), 1)
+        rate = min(1.0, max(0.01,
+                            3.0 * float(min_edge_px) / float(max_dim)))
+        key = (bool(relaxed), round(rate, 4))
+        cache = getattr(self, "_backend_cache", None)
+        if cache is None:
+            cache = self._backend_cache = {}
+        backend = cache.get(key)
+        if backend is None:
+            dictionary = self._backend.dictionary
+            backend = _ArucoBackend(dictionary, relaxed=relaxed,
+                                    min_perimeter_rate=rate)
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = backend
+        return backend
+
     def _required_ids(self) -> set:
         if self.pose_mode == "board" and self._board is not None:
             return {int(m.id) for m in self._board.markers}
         return {int(self.target_id)}
 
     def _needs_fallback(self, markers: list) -> bool:
-        """当前结果是否缺少目标/Board 标记。"""
+        """当前结果是否缺少目标/Board 标记。
+
+        Board 模式按 C# 参考实现：可见的 Board 标记不足最少数量（默认 2）时
+        就算“缺”：只认出一个侧码时仍要继续跑放宽检测与局部放大重试，
+        否则下一帧很容易因只剩 1 个码而丢失位姿。
+        """
+        if self.pose_mode == "board" and self._board is not None:
+            known = {int(m.id) for m in markers
+                     if self._board.find(int(m.id)) is not None}
+            return len(known) < max(2, int(self.board_min_markers))
         if not markers:
             return True
         required = self._required_ids()
@@ -2199,18 +2339,45 @@ class MarkerToolLocalizer:
                 target[i] = marker
 
     def _detect_with_fallback(self, gray: np.ndarray,
-                              ox: int = 0, oy: int = 0) -> list:
-        markers = self._detect(gray)
-        if self._needs_fallback(markers) and self._fallback is not None:
+                              ox: int = 0, oy: int = 0,
+                              allow_fallback: bool = True,
+                              min_edge_px: float | None = None) -> list:
+        markers = self._detect(gray, min_edge_px=min_edge_px)
+        if (allow_fallback and self._needs_fallback(markers)
+                and self._fallback is not None):
             # 从未见过标记时不必每次双路检测；每 6 个空帧做一次放宽搜索。
             if self._tracks or markers or self._empty_frames % 6 == 0:
-                self._merge(markers, self._detect(gray, self._fallback))
+                self._diag["fallback"] = True
+                fallback = self._backend_for(
+                    gray, relaxed=True, min_edge_px=min_edge_px)
+                self._merge(markers, self._detect(gray, fallback))
         if ox or oy:
             off = np.array([ox, oy], np.float32)
             for m in markers:
                 m.corners = m.corners + off
                 m.center = (m.center[0] + ox, m.center[1] + oy)
         return markers
+
+    def _heavy_retry_due(self, now: float) -> bool:
+        """放宽检测/局部放大这类昂贵重试的节流门。"""
+        if now - self._last_heavy_t < self.heavy_retry_s:
+            return False
+        self._last_heavy_t = now
+        return True
+
+    def _within_budget(self, t_start: float) -> bool:
+        return ((time.perf_counter() - t_start) * 1000.0
+                < self.frame_budget_ms)
+
+    def _large_marker(self) -> bool:
+        """已知标记足够大（>=50px）时，放宽检测/放大重试没有必要且很贵。"""
+        return float(self._last_edge or 0.0) >= 50.0
+
+    def _fallback_allowed(self, t_start: float) -> bool:
+        """宽松检测仅在标记偏小且长时间未锁定（含首次搜索）时启用。"""
+        if self._large_marker() or not self._within_budget(t_start):
+            return False
+        return (time.monotonic() - self._last_ok_t) >= 1.0
 
     # ------------------------------------------------ 分级调度：ROI / 全图
     @staticmethod
@@ -2223,66 +2390,117 @@ class MarkerToolLocalizer:
             self._prev_gray = gray
 
     def _detect_near(self, bgr: np.ndarray) -> list:
-        """ROI 跟踪 → 光流 → 全图搜索（可降采样）→ 局部放大重试。
+        """ROI 跟踪 → 放宽检测 / 局部放大重试 → 全图搜索。
 
-        真实 1080p 全图检测 30ms+，锁定后小 ROI 只要 2~6ms；这是把标记
-        接入 30FPS 流水线的前提。灰度只转 ROI/降采样图，不转整帧。
+        对应 C# DetectRawMarkers：Board 模式虽然不做 LK 光流（追踪角点会在
+        标记移开后滞留），但仍保留 ROI 放大重解；只认出 1 个 Board 码时不提前
+        返回，继续补缺失的侧码。全图灰度按需生成，稳定锁定时零额外开销。
         """
         self._did_search = False
         self._last_search_gray = None
+        t_start = time.perf_counter()
         now = time.monotonic()
-        need_gray = bool(self.optical_flow
-                         and (self._track_box is not None or self._tracks))
-        gray_full = self._gray(bgr) if need_gray else None
+        # 宽松检测/放大重试不每帧都跑：多个检测器叠在 2448x2048 上会
+        # 把单帧推到 150ms 级，按 heavy_retry_s 节流后只偶尔补检。
+        heavy = self._heavy_retry_due(now)
+        gray_full = None
+
+        def full_gray():
+            nonlocal gray_full
+            if gray_full is None:
+                gray_full = self._gray(bgr)
+            return gray_full
+
+        roi_markers: list = []
 
         # 1) 上次位置附近
         if self._track_box is not None:
             x0, y0, x1, y1 = self._track_box
-            size = max(self.roi_min_px, x1 - x0, y1 - y0)
+            size = min(max(self.roi_min_px, x1 - x0, y1 - y0),
+                       self.roi_max_px)
             cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
             half = size * 0.5 + self.roi_margin_px
             bx0 = max(0, int(round(cx - half)))
             by0 = max(0, int(round(cy - half)))
             bx1 = min(bgr.shape[1], int(round(cx + half)))
             by1 = min(bgr.shape[0], int(round(cy + half)))
+            self._diag["box_px"] = int(max(bx1 - bx0, by1 - by0))
             if bx1 - bx0 >= 32 and by1 - by0 >= 32:
                 gray = self._gray(bgr[by0:by1, bx0:bx1])
                 self._did_search = True
+                self._diag["roi"] = True
                 self._last_search_gray = gray
-                markers = self._detect_with_fallback(gray, bx0, by0)
-                if markers:
+                # ROI 内只跑主检测器：宽松检测留给全图搜索（长时间失锁时），
+                # 避免每个 ROI 帧被放宽参数拖到 100ms 以上。
+                markers = self._detect_with_fallback(
+                    gray, bx0, by0, allow_fallback=False,
+                    min_edge_px=self._min_edge_input())
+                # 局部放大重解：只补尚未检出的码（与 C# DetectTrackedRegions 一致）
+                if (self._needs_fallback(markers) and self.zoom_retry
+                        and self._tracks and heavy
+                        and not self._large_marker()
+                        and self._within_budget(t_start)):
+                    self._diag["zoom"] = True
+                    self._merge(markers, self._detect_zoom(
+                        full_gray(), now,
+                        exclude_ids={int(m.id) for m in markers}))
+                if not self._needs_fallback(markers):
                     self._roi_miss = 0
                     self._update_track(markers)
                     self._remember_gray(gray_full)
                     return markers
-                self._roi_miss += 1
-                # 解码失败时优先用光流（便宜），再考虑放宽/放大
-                if self.optical_flow and gray_full is not None:
-                    tracked = self._track_flow(gray_full, now)
+                # 解码失败/不足时优先用光流（仅单标记模式启用，便宜）
+                if self.optical_flow:
+                    tracked = self._track_flow(full_gray(), now)
                     if tracked:
-                        self._update_track(tracked)
-                        self._remember_gray(gray_full)
-                        return tracked
+                        self._merge(markers, tracked)
+                        if not self._needs_fallback(markers):
+                            self._roi_miss = 0
+                            self._update_track(markers)
+                            self._remember_gray(gray_full)
+                            return markers
+                self._roi_miss += 1
+                if markers:
+                    # 部分命中：仍然刷新单码轨迹，但不让 track_box 缩水
+                    self._update_track(markers)
                 if self._roi_miss < self.roi_miss_limit:
                     self._remember_gray(gray_full)
-                    return []
+                    return markers
                 self._track_box = None
+                roi_markers = list(markers)
+                # 不在同一帧继续叠全图搜索：留到下一帧错峰执行，
+                # 避免 ROI+全图+zoom+fallback 叠成 300~600ms 的卡顿尖峰。
+                self._remember_gray(gray_full)
+                return roi_markers
 
         # 2) 全图搜索（按 stride 节流）
         if self._frame_idx - self._last_search_idx < self._search_stride():
             self._remember_gray(gray_full)
-            return []
+            return roi_markers
         self._last_search_idx = self._frame_idx
         self._did_search = True
-        markers = self._detect_full(bgr)
-        if self._needs_fallback(markers) and self.optical_flow \
-                and gray_full is not None:
-            self._merge(markers, self._track_flow(gray_full, now))
-        if self._needs_fallback(markers) and self.zoom_retry \
-                and gray_full is not None:
-            self._merge(markers, self._detect_zoom(gray_full, now))
-        if markers:
+        self._diag["full"] = True
+        t_full = time.perf_counter()
+        markers = self._detect_full(
+            bgr,
+            allow_fallback=(heavy and self._fallback_allowed(t_start)))
+        self._diag["full_ms"] = round(
+            (time.perf_counter() - t_full) * 1000.0, 1)
+        if roi_markers:
+            self._merge(markers, roi_markers)
+        if self._needs_fallback(markers) and self.optical_flow:
+            self._merge(markers, self._track_flow(full_gray(), now))
+        if (self._needs_fallback(markers) and self.zoom_retry
+                and self._tracks and heavy
+                and not self._large_marker()
+                and self._within_budget(t_start)):
+            self._diag["zoom"] = True
+            self._merge(markers, self._detect_zoom(
+                full_gray(), now,
+                exclude_ids={int(m.id) for m in markers}))
+        if not self._needs_fallback(markers):
             self._roi_miss = 0
+        if markers:
             self._update_track(markers)
         if gray_full is None and self.optical_flow and markers:
             # 首帧锁定后补一张全图灰度，下一帧光流才有同尺寸的上一帧
@@ -2304,13 +2522,16 @@ class MarkerToolLocalizer:
         return (self._frame_idx - self._last_search_idx
                 >= self._search_stride())
 
-    def _detect_full(self, bgr: np.ndarray) -> list:
+    def _detect_full(self, bgr: np.ndarray,
+                     allow_fallback: bool = True) -> list:
         """全图搜索：能降采样就降采样，再对每个候选做全分辨率精修。"""
         scale = float(np.clip(self.search_scale, 0.25, 1.0))
-        # Board 小标记（12~15mm ≈ 25~40px）降采样会掉到 20px 以下；
-        # 已知上次像素尺寸时，保证搜索图上不小于 24px。
         if self.pose_mode == "board":
-            scale = 1.0
+            # Board 小标记（12~15mm ≈ 25~40px）降采样会掉到 20px 以下：
+            # 尺寸未知或偏小时全分辨率搜索；已知标记够大时 0.5 倍提速，
+            # 再用 _refine 做全分辨率精修（漏检会在下方自动退回全分辨率）。
+            edge = float(self._last_edge or 0.0)
+            scale = 0.5 if edge > 0 and edge * 0.5 >= 28.0 else 1.0
         elif self._last_edge > 0:
             if self._last_edge * scale < 24.0:
                 scale = 1.0
@@ -2320,6 +2541,7 @@ class MarkerToolLocalizer:
             if self._search_alt % 2 == 1:
                 scale = 1.0
             self._search_alt += 1
+        self._diag["scale"] = round(float(scale), 3)
 
         # 可选检测 ROI（原图像素 → 当前工作图坐标）
         image = bgr
@@ -2339,23 +2561,44 @@ class MarkerToolLocalizer:
                                interpolation=cv2.INTER_AREA)
             gray = self._gray(small)
             self._last_search_gray = gray
-            found = self._detect_with_fallback(gray)
+            min_edge = self._min_edge_input()
+            found = self._detect_with_fallback(
+                gray, allow_fallback=allow_fallback,
+                min_edge_px=min_edge * scale)
             inv = 1.0 / scale
             markers = []
             for m in found:
                 quad = m.corners * inv + np.array([ox, oy], np.float32)
                 markers.append(_marker_from_corners(m.id, quad, m.is_tracked))
+            if not markers and self._last_edge > 0:
+                # 上次尺寸偏大但这次降采样漏检（例如板子拿远了）：
+                # 立刻按全分辨率再搜一次兜底，避免一直卡在 0.5 倍。
+                scale = 1.0
+                self._diag["scale"] = 1.0
+                gray = self._gray(image)
+                self._last_search_gray = gray
+                markers = self._detect_with_fallback(
+                    gray, ox, oy, allow_fallback=allow_fallback,
+                    min_edge_px=min_edge)
         else:
             gray = self._gray(image)
             self._last_search_gray = gray
-            markers = self._detect_with_fallback(gray, ox, oy)
+            markers = self._detect_with_fallback(
+                gray, ox, oy, allow_fallback=allow_fallback,
+                min_edge_px=self._min_edge_input())
         if self.refine and scale < 0.999:
+            t_ref = time.perf_counter()
             markers = [self._refine(bgr, m) for m in markers]
+            self._diag["refine_ms"] = round(
+                (time.perf_counter() - t_ref) * 1000.0, 1)
+            self._diag["refine_n"] = len(markers)
         return markers
 
-    def _detect_in(self, crop: np.ndarray, ox: int, oy: int) -> list:
-        """在裁剪图上检测并把角点偏移回全图（含备用检测器）。"""
-        return self._detect_with_fallback(crop, ox, oy)
+    def _detect_in(self, crop: np.ndarray, ox: int, oy: int,
+                   min_edge_px: float | None = None) -> list:
+        """在裁剪图上检测并把角点偏移回全图（精修只跑主检测器）。"""
+        return self._detect_with_fallback(
+            crop, ox, oy, allow_fallback=False, min_edge_px=min_edge_px)
 
     def _refine(self, bgr: np.ndarray, marker: DetectedMarker) -> DetectedMarker:
         """在降采样粗定位的全分辨率小 ROI 里重检，拿回亚像素角点。"""
@@ -2368,7 +2611,8 @@ class MarkerToolLocalizer:
         if x1 - x0 < 24 or y1 - y0 < 24:
             return marker
         crop = bgr[y0:y1, x0:x1]
-        found = self._detect_in(self._gray(crop), x0, y0)
+        found = self._detect_in(self._gray(crop), x0, y0,
+                                min_edge_px=self._min_edge_input())
         same = [m for m in found if int(m.id) == int(marker.id)]
         if not same:
             return marker
@@ -2443,14 +2687,17 @@ class MarkerToolLocalizer:
             out.append(marker)
         return out
 
-    def _detect_zoom(self, gray: np.ndarray, now: float) -> list:
+    def _detect_zoom(self, gray: np.ndarray, now: float,
+                     exclude_ids=None) -> list:
         """在上一帧标记位置附近裁剪并放大后重试解码（小标记/轻微模糊）。"""
         required = self._required_ids()
+        exclude = {int(v) for v in (exclude_ids or ())}
         cands = [(mid, t) for mid, t in self._tracks.items()
-                 if int(mid) in required
+                 if int(mid) in required and int(mid) not in exclude
                  and now - float(t["last_seen"]) <= 0.8]
         cands.sort(key=lambda kv: -float(kv[1]["last_seen"]))
-        cands = cands[:3]
+        # 每次最多放大重试 1 个候选：多候选叠着跑每次数倍耗时
+        cands = cands[:1]
         out = []
         for mid, track in cands:
             corners = np.asarray(track["corners"], np.float32).reshape(4, 2)
@@ -2477,9 +2724,11 @@ class MarkerToolLocalizer:
                                  interpolation=cv2.INTER_CUBIC)
             else:
                 inp = crop
-            found = self._detect(inp)
+            found = self._detect(inp, min_edge_px=self._min_edge_input())
             if not found and self._fallback is not None:
-                found = self._detect(inp, self._fallback)
+                found = self._detect(
+                    inp, self._backend_for(
+                        inp, relaxed=True, min_edge_px=self._min_edge_input()))
             for m in found:
                 if int(m.id) != int(mid):
                     continue
@@ -2496,11 +2745,6 @@ class MarkerToolLocalizer:
     def _update_track(self, markers: list) -> None:
         now = time.monotonic()
         used = self._used_markers(markers)
-        if used:
-            xs = np.concatenate([m.corners[:, 0] for m in used])
-            ys = np.concatenate([m.corners[:, 1] for m in used])
-            self._track_box = (float(xs.min()), float(ys.min()),
-                               float(xs.max()), float(ys.max()))
         for m in markers:
             mid = int(m.id)
             track = self._tracks.get(mid)
@@ -2518,6 +2762,35 @@ class MarkerToolLocalizer:
                 else:
                     track["last_detected"] = now
                     track["tracked_frames"] = 0
+        if used:
+            xs = np.concatenate([m.corners[:, 0] for m in used])
+            ys = np.concatenate([m.corners[:, 1] for m in used])
+            cur = (float(xs.min()), float(ys.min()),
+                   float(xs.max()), float(ys.max()))
+            complete = True
+            if self.pose_mode == "board" and self._board is not None:
+                known = {int(m.id) for m in used}
+                complete = len(known) >= max(2, int(self.board_min_markers))
+            if complete or self._track_box is None:
+                self._track_box = cur
+            else:
+                # Board 只认出一部分码：保持上一完整框，并与最近轨迹取并集，
+                # 防止下一帧 ROI 缩到单个码周围把其它斜面码裁掉。
+                boxes = [self._track_box, cur]
+                required = self._required_ids()
+                for mid, tr in self._tracks.items():
+                    if int(mid) not in required:
+                        continue
+                    if now - float(tr["last_seen"]) > 0.8:
+                        continue
+                    c = np.asarray(tr["corners"], np.float32).reshape(4, 2)
+                    boxes.append((float(c[:, 0].min()),
+                                  float(c[:, 1].min()),
+                                  float(c[:, 0].max()),
+                                  float(c[:, 1].max())))
+                self._track_box = (
+                    min(b[0] for b in boxes), min(b[1] for b in boxes),
+                    max(b[2] for b in boxes), max(b[3] for b in boxes))
         stale = [mid for mid, t in self._tracks.items()
                  if now - float(t["last_seen"]) > 0.8]
         for mid in stale:
@@ -2753,23 +3026,27 @@ class MarkerToolLocalizer:
                                              enable_continuity):
             return None
 
+        origin_cam = tvec.reshape(3)
+        local_tip = np.array([0.0, 0.0, -self.tip_offset_mm], np.float64)
+        tip_cam = rot @ local_tip + origin_cam
+        axis_end = rot @ np.array([0.0, 0.0, -50.0], np.float64) + tip_cam
         r0 = np.zeros((3, 1), np.float64)
         t0 = np.zeros((3, 1), np.float64)
-        tip_cam = tvec.reshape(3)
-        axis_cam = rot @ np.array([0.0, 0.0, -50.0]) + tip_cam
         pts, _ = cv2.projectPoints(
-            np.asarray([tip_cam, axis_cam], np.float32).reshape(-1, 1, 3),
+            np.asarray([origin_cam, tip_cam, axis_end],
+                       np.float32).reshape(-1, 1, 3),
             r0, t0, intr.matrix(), intr.dist())
         pts = pts.reshape(-1, 2)
-        tip_px = tuple(float(v) for v in pts[0])
-        axis = _unit(pts[1] - pts[0])
-        valid = bool(np.isfinite(tvec).all() and tvec[2] > 0
+        origin_px = tuple(float(v) for v in pts[0])
+        tip_px = tuple(float(v) for v in pts[1])
+        axis = _unit(pts[2] - pts[1])
+        valid = bool(np.isfinite(tvec).all() and origin_cam[2] > 0
                      and np.isfinite(pts).all())
         edge = float(min(m.edge_avg_px for m in used)) if used else 0.0
         return MarkerPose(
             rvec=rvec, tvec=tvec.reshape(3), rotation=rot,
             reproj_rms_px=float(rms), tip_camera_mm=tip_cam,
-            tip_px=tip_px, marker_center_px=tip_px, axis_px=axis,
+            tip_px=tip_px, marker_center_px=origin_px, axis_px=axis,
             corners=[(int(d.id), d.corners.copy()) for d in used],
             geometry_valid=valid, used_ids=sorted(used_ids),
             visible_ids=sorted(visible), unknown_ids=sorted(set(unknown)),

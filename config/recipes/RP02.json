@@ -1,0 +1,61 @@
+{
+  "id": "RP02",
+  "name": "电批批头识别",
+  "version": "1.0",
+  "revision": 1,
+  "status": "active",
+  "tags": [
+    "电批"
+  ],
+  "description": "用六棱台帽图码定位电批批头位置（先在工位相机里选帽版本并填尖端偏移）",
+  "updated_at": "2026-12-29T14:11:41+08:00",
+  "station_ids": [
+    "ST01"
+  ],
+  "runtime": {
+    "strict": false,
+    "warmup_frames": 12,
+    "stride": 1,
+    "out_scale": 1.0,
+    "vac_start_ratio": 0.9,
+    "weld_unlock_fallback_s": 0.0
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "name": "电批批头定位",
+      "action": "电批批头定位",
+      "phase": "定位",
+      "enabled": true,
+      "required": true,
+      "detector": "marker_tip",
+      "roi_refs": [],
+      "params": {
+        "hold_s": 0.3,
+        "require_stable": 0
+      },
+      "gate": {
+        "mode": "at_start",
+        "after": "",
+        "need": 0.0,
+        "fallback_s": 0.0,
+        "on_fallback": "unlock"
+      },
+      "complete": {
+        "mode": "threshold",
+        "need": 1.0
+      },
+      "tolerance": {
+        "enabled": false,
+        "grace_s": 0.0,
+        "keep_until": "",
+        "on_expire": "continue"
+      },
+      "timeout_s": 120.0,
+      "views": [],
+      "fusion": "primary",
+      "quorum": 1
+    }
+  ],
+  "schema": 3
+}

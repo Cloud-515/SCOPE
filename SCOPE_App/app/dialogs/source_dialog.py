@@ -499,14 +499,14 @@ class SourceDialog(QDialog):
         self.preview_note.setText("预览（该帧仅用于确认画面，不参与识别）：")
 
     def _check_calib(self, width: int, height: int) -> None:
-        """视频源与标定参考帧尺寸不一致时提醒（ROI 很可能对不上）。"""
+        """视频源与标定参考帧尺寸不一致时提醒（检测区域很可能对不上）。"""
         if self.calib is None or not width or not height:
             return
         cw, ch = self.calib.frame_size
         if (int(cw), int(ch)) != (int(width), int(height)):
             self._warn(f"注意：该视频源是 {width}×{height}，而标定 "
                        f"{self.calib.id} 的参考帧是 {cw}×{ch}，"
-                       f"ROI 定义在参考帧坐标系里，尺寸不同会导致 ROI 对不上，"
+                       f"检测区域是按参考帧坐标画的，尺寸不同会对不上，"
                        f"需要重新标定。")
         elif (self.calib.source_video and self.rb_file.isChecked()
               and os.path.basename(self.ed_file.text().strip())

@@ -6,6 +6,10 @@
         --marker config/markers/vacuum_CAM1.json \
         --out out/vacuum_marker_overlay.mp4 --csv out/vacuum_marker.csv
 
+    # 电批六棱台帽：直接按帽版本选内置 Board（45/52/60 三种都可）
+    python tools/marker_replay.py --video out/driver.mp4 --crown 52 \
+        --out out/driver_overlay.mp4 --csv out/driver.csv
+
 marker JSON 可以直接是相机配置里的 marker 块，也可以是 {"marker": {...}}。
 若要临时覆盖内参：--intrinsics config/calib/camera_CAM1.json
 
@@ -31,8 +35,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from scope.marker_tool import (  # noqa: E402
-    DetectedMarker, Intrinsics, MarkerToolLocalizer, ToolBoard,
-    ToolBoardMarker, generate_board_marker, is_top_facing_corners)
+    CROWN_PRESET_ORDER, CROWN_PRESETS, FAMILIES, DetectedMarker, Intrinsics,
+    MarkerToolLocalizer, ToolBoard, ToolBoardMarker, crown_board_file,
+    generate_board_marker, is_top_facing_corners)
 
 
 def _detected(marker_id, quad):
@@ -111,10 +116,38 @@ def load_marker(path: str) -> dict:
     return data
 
 
+def crown_settings(key: str, family: str | None = None) -> dict:
+    """按内置六棱台帽版本生成 marker 配置（与配置台预设同一份参数）。"""
+    preset = CROWN_PRESETS[str(key)]
+    fam = str(family or preset["family"])
+    return {
+        "enable": True,
+        "role": "shadow",
+        "pose": "board",
+        "tool": "driver",
+        "family": fam,
+        "board_file": crown_board_file(key, fam) or preset["board_file"],
+        "intrinsics": "",
+        "hfov_deg": 60.0,
+        "min_edge_px": 20,
+        "max_reproj_px": 2.0,
+        "lost_frames": 10,
+        "fallback_after": 15,
+        "only_active": False,
+        "apply_to": ["marker_tip"],
+        "board_min_markers": 2,
+        "board_confirm_hits": 2,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="标记定位离线回放")
     ap.add_argument("--video", required=True)
-    ap.add_argument("--marker", required=True, help="marker 配置 JSON")
+    ap.add_argument("--marker", default=None, help="marker 配置 JSON")
+    ap.add_argument("--crown", choices=list(CROWN_PRESET_ORDER), default=None,
+                    help="按内置六棱台帽版本回放（45/52/60），与 --marker 二选一")
+    ap.add_argument("--family", choices=list(FAMILIES), default=None,
+                    help="--crown 使用的标记家族（默认 aruco4x4_50）")
     ap.add_argument("--out", default=None, help="叠加视频（可选）")
     ap.add_argument("--csv", default=None, help="逐帧 CSV（可选）")
     ap.add_argument("--start", type=float, default=0.0, help="起始秒")
@@ -124,18 +157,34 @@ def main() -> int:
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--intrinsics", default=None)
     ap.add_argument("--hfov", type=float, default=None)
+    ap.add_argument("--tip-offset-mm", type=float, default=None,
+                    help="覆盖 tip_offset_mm（board 模式=帽底边到批头尖）")
+    ap.add_argument("--max-rms", type=float, default=None,
+                    help="覆盖 max_reproj_px（纸折帽褶皱可放宽到 5~6）")
+    ap.add_argument("--conf-min", type=float, default=None,
+                    help="覆盖 conf_min（纸折帽可放宽到 0.2）")
     args = ap.parse_args()
 
-    settings = load_marker(args.marker)
+    if not args.marker and not args.crown:
+        ap.error("请给 --marker <marker.json> 或 --crown {45,52,60}")
+    settings = (crown_settings(args.crown, args.family) if args.crown
+                else load_marker(args.marker))
     # 回放工具本身就是为了测试标记，强制打开（配置文件里的 enable=false 不影响）
     settings["enable"] = True
     if args.intrinsics:
         settings["intrinsics"] = args.intrinsics
     if args.hfov is not None:
         settings["hfov_deg"] = float(args.hfov)
+    if args.tip_offset_mm is not None:
+        settings["tip_offset_mm"] = float(args.tip_offset_mm)
+    if args.max_rms is not None:
+        settings["max_reproj_px"] = float(args.max_rms)
+    if args.conf_min is not None:
+        settings["conf_min"] = float(args.conf_min)
     print(json.dumps({k: settings[k] for k in sorted(settings)
                       if k in ("pose", "role", "family", "id", "edge_mm",
-                               "tip_offset_mm", "board_file", "intrinsics")},
+                               "tip_offset_mm", "board_file", "intrinsics",
+                               "hfov_deg")},
                      ensure_ascii=False))
 
     cap = cv2.VideoCapture(args.video)

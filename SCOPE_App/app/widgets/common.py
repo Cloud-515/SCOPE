@@ -5,7 +5,8 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QProgressBar,
-                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+                               QPushButton, QSizePolicy, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from .. import theme
 
@@ -74,6 +75,43 @@ class Card(QFrame):
 
     def is_collapsed(self) -> bool:
         return self._collapsed
+
+    def add_collapse_button(self, expanded: bool = True) -> QToolButton:
+        """标题栏加展开/收起箭头；返回按钮方便外部联动。"""
+        if self.head_layout is None:
+            return None
+        chevron = QToolButton()
+        chevron.setAutoRaise(True)
+        chevron.setFixedSize(20, 20)
+        chevron.setCheckable(True)
+        chevron.setChecked(bool(expanded))
+        chevron.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        chevron.setToolTip("展开 / 收起")
+        def _toggle(checked: bool) -> None:
+            self.set_collapsed(not checked)
+            chevron.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+        chevron.toggled.connect(_toggle)
+        self.head_layout.insertWidget(0, chevron)
+        self.set_collapsed(not expanded)
+        return chevron
+
+
+class HintBanner(QFrame):
+    """浅底提示条：标题 + 一行/两行说明，用于页面内的规则提示。"""
+
+    def __init__(self, title: str, text: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("HintBanner")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 8, 10, 8)
+        v.setSpacing(2)
+        self.title_label = QLabel(title)
+        self.title_label.setProperty("role", "bodyStrong")
+        self.text_label = QLabel(text)
+        self.text_label.setProperty("role", "caption")
+        self.text_label.setWordWrap(True)
+        v.addWidget(self.title_label)
+        v.addWidget(self.text_label)
 
 
 class Badge(QLabel):

@@ -3,9 +3,9 @@
   "theme": "dark",
   "language": "zh-CN",
   "window": {
-    "height": 680,
-    "maximized": false,
-    "width": 1106
+    "height": 1129,
+    "maximized": true,
+    "width": 2048
   },
   "live": {
     "auto_start": false,
@@ -75,6 +75,17 @@
       "scale": 0.67,
       "threads": 2,
       "view": "canvas"
+    },
+    "diag": {
+      "enabled": true,
+      "fps": 30.0,
+      "scale": 0.5,
+      "codec": "libx264",
+      "crf": 24,
+      "preset": "ultrafast",
+      "max_s": 900.0,
+      "max_mb": 2000.0,
+      "queue_size": 60
     },
     "dir": "out",
     "log_csv": "",

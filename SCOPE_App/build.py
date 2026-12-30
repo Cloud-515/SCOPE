@@ -139,6 +139,8 @@ def main() -> int:
         "--paths", str(PROJECT),
         "--collect-submodules", "scope",
         "--hidden-import", "scope.runtime",
+        # 相机实时预览对话框（station.py 内延迟 import，显式收进包）
+        "--hidden-import", "app.dialogs.camera_preview",
         # 配置台分页的 CJK 文字渲染走 PIL（cjktext 里是函数内延迟 import）
         "--hidden-import", "PIL.Image",
         "--hidden-import", "PIL.ImageDraw",

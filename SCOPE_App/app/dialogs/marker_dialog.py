@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
 
 import cv2
 from PySide6.QtCore import Qt
@@ -25,13 +27,20 @@ from ..widgets.video_view import VideoView
 from .source_dialog import grab_frame
 
 try:
-    from scope.marker_tool import FAMILIES, MarkerToolLocalizer, family_info
+    from scope.marker_tool import (CROWN_PRESET_ORDER, CROWN_PRESETS,
+                                   FAMILIES, MarkerToolLocalizer,
+                                   crown_board_file, family_info)
 except Exception:                                     # noqa: BLE001
     FAMILIES = {}
+    CROWN_PRESETS = {}
+    CROWN_PRESET_ORDER = ()
     MarkerToolLocalizer = None
 
     def family_info(key):                              # type: ignore
         return {"display": str(key), "dictionary": "", "max_id": 49}
+
+    def crown_board_file(key, family=None):            # type: ignore
+        return ""
 
 
 ROLE_ITEMS = (
@@ -41,11 +50,38 @@ ROLE_ITEMS = (
 )
 
 
-def _job_marker_test(ctx, settings, source, is_camera):
-    """后台：抓一帧 → 跑定位 → 返回 (定位结果, 说明, 标注图)。"""
-    frame = grab_frame(source, is_camera=is_camera)
+def _grab_marker_test_frame(cam_settings: dict):
+    """抓测试帧；返回 (frame, error)。海康源走 MVS，其余走 OpenCV。"""
+    settings = dict(cam_settings or {})
+    src = str(settings.get("source") or "file")
+    if src == "hik":
+        try:
+            from scope.hik_capture import probe_hik_capture
+        except Exception as exc:                      # noqa: BLE001
+            return None, f"海康采集模块不可用：{exc}"
+        result = probe_hik_capture(settings, preview=True, timeout_s=2.5)
+        info = result.get("info") or {}
+        frame = result.get("frame")
+        if frame is None:
+            return None, (str(info.get("error") or "")
+                          or "海康相机抓帧失败（检查相机是否被占用/曝光/触发方式）")
+        return frame, ""
+    if src == "device":
+        frame = grab_frame(int(settings.get("device_index") or 0), True)
+    elif src == "rtsp":
+        frame = grab_frame(str(settings.get("rtsp") or ""), True)
+    else:
+        frame = grab_frame(str(settings.get("fallback_file") or ""), False)
     if frame is None:
-        return {"error": "抓不到画面（相机被占用/文件不存在/RTSP 超时）"}
+        return None, "抓不到画面（相机被占用/文件不存在/RTSP 超时）"
+    return frame, ""
+
+
+def _job_marker_test(ctx, settings, cam_settings):
+    """后台：抓一帧 → 跑定位 → 返回 (定位结果, 说明, 标注图)。"""
+    frame, err = _grab_marker_test_frame(cam_settings)
+    if frame is None:
+        return {"error": err or "抓不到画面"}
     if MarkerToolLocalizer is None:
         return {"error": "marker_tool 模块不可用"}
     loc = MarkerToolLocalizer(settings,
@@ -121,8 +157,8 @@ class MarkerDialog(QDialog):
         self.sp_tip.setDecimals(1)
         self.sp_tip.setSuffix(" mm")
         self.sp_tip.setToolTip(
-            "标记中心到工具尖端的轴向距离；正值沿标记 -Z（朝工具内部/尖端）。"
-            "board 模式忽略此项。")
+            "尖端相对标记/Board 原点的轴向距离；正值沿 -Z（朝工具尖端/工作端）。"
+            "single=标记中心到尖端；board=帽底边中心到批头尖（0=原点即尖端）。")
         form.addRow("尖端偏移", self.sp_tip)
 
         row_board = QWidget()
@@ -135,6 +171,22 @@ class MarkerDialog(QDialog):
         hb.addWidget(self.ed_board, 1)
         hb.addWidget(btn_board)
         form.addRow("Board 文件", row_board)
+
+        self.cb_crown = QComboBox()
+        self.cb_crown.addItem("自定义 / 手选 Board 文件", "")
+        for key in (CROWN_PRESET_ORDER or tuple(CROWN_PRESETS)):
+            preset = CROWN_PRESETS.get(key)
+            if not preset:
+                continue
+            self.cb_crown.addItem(str(preset.get("label") or key), key)
+        self.cb_crown.setToolTip(
+            "选择六棱台帽版本，自动填入对应角度的 Board 文件（45°/52°/60°）；"
+            "Board 字典跟随上方「标记家族」（ArUco / AprilTag 均可）。"
+            "实测尺寸与标称不同或使用自定义 Board 时选“自定义”。")
+        self.cb_crown.currentIndexChanged.connect(self._on_crown_changed)
+        form.addRow("六棱台帽", self.cb_crown)
+        self.ed_board.textEdited.connect(lambda _t: self._sync_crown_combo())
+        self.cb_family.currentIndexChanged.connect(self._on_family_changed)
 
         row_intr = QWidget()
         hi = QHBoxLayout(row_intr)
@@ -184,8 +236,8 @@ class MarkerDialog(QDialog):
 
         self.ed_apply = QLineEdit()
         self.ed_apply.setPlaceholderText("dust_coverage")
-        self.ed_apply.setToolTip("允许使用标记尖端的检测器，逗号分隔")
-        form.addRow("适用检测器", self.ed_apply)
+        self.ed_apply.setToolTip("允许使用标记尖端的检测方式，多个用逗号分隔")
+        form.addRow("适用检测方式", self.ed_apply)
 
         root.addLayout(form)
 
@@ -208,7 +260,8 @@ class MarkerDialog(QDialog):
         hint = QLabel(
             "标记必须完整可见（不能被手/机身遮住），打印标记要用哑光纸；"
             "手机屏只用于台架验证。single 模式需要卡尺实测边长；"
-            "board 模式需要先按实测半径/z 生成 toolboard.json。")
+            "六棱台帽选内置 45°/52°/60° 会自动填入对应 Board，"
+            "实测尺寸不同请重新生成 Board 后手选。")
         hint.setWordWrap(True)
         hint.setProperty("role", "dim")
         root.addWidget(hint)
@@ -239,6 +292,7 @@ class MarkerDialog(QDialog):
         self.sp_edge.setValue(float(s.get("edge_mm") or 0.0))
         self.sp_tip.setValue(float(s.get("tip_offset_mm") or 0.0))
         self.ed_board.setText(str(s.get("board_file") or ""))
+        self._sync_crown_combo()
         self.ed_intr.setText(str(getattr(self.cam, "intrinsics", "") or ""))
         self.sp_hfov.setValue(float(getattr(self.cam, "hfov_deg", 60.0) or 60.0))
         self.sp_min_edge.setValue(float(s.get("min_edge_px") or 20.0))
@@ -304,11 +358,26 @@ class MarkerDialog(QDialog):
     # ------------------------------------------------------------ 测试
     def _test(self) -> None:
         data = self.collect()
-        src = self.cam.resolved_source()
-        is_camera = str(self.cam.source) in ("device", "rtsp")
+        try:
+            cam_settings = asdict(self.cam) if is_dataclass(self.cam) else {}
+        except Exception:                             # noqa: BLE001
+            cam_settings = {}
+        if not cam_settings:
+            cam_settings = {
+                "source": str(getattr(self.cam, "source", "file") or "file"),
+                "device_index": int(getattr(self.cam, "device_index", 0) or 0),
+                "rtsp": str(getattr(self.cam, "rtsp", "") or ""),
+                "fallback_file": str(getattr(self.cam, "fallback_file", "") or ""),
+                "hik_serial": str(getattr(self.cam, "hik_serial", "") or ""),
+                "exposure_us": float(getattr(self.cam, "exposure_us", 0.0) or 0.0),
+                "gain_db": float(getattr(self.cam, "gain_db", 0.0) or 0.0),
+                "width": int(getattr(self.cam, "width", 0) or 0),
+                "height": int(getattr(self.cam, "height", 0) or 0),
+                "fps": float(getattr(self.cam, "fps", 0.0) or 0.0),
+            }
         self.btn_test.setEnabled(False)
-        if not self._job.start("标记测试", _job_marker_test, data, src,
-                               is_camera):
+        if not self._job.start("标记测试", _job_marker_test, data,
+                               cam_settings):
             self.btn_test.setEnabled(True)
             self.lbl_status.setText("上一个测试还没结束")
 
@@ -322,10 +391,72 @@ class MarkerDialog(QDialog):
             return
         loc = result["loc"]
         self.view.set_frame(result["canvas"])
+        tip = getattr(loc, "tip_px", None)
+        tip_txt = (f"  tip=({float(tip[0]):.0f},{float(tip[1]):.0f})"
+                   if tip is not None else "")
         self.lbl_status.setText(
             f"{result.get('info', '')}  ·  state={loc.state}  "
-            f"rms={loc.rms_px:.2f}px  edge={loc.edge_px:.0f}px  "
-            f"ids={loc.ids}  {loc.reason or ''}")
+            f"rms={loc.rms_px:.2f}px  edge={loc.edge_px:.0f}px"
+            f"{tip_txt}  ids={loc.ids}  {loc.reason or ''}")
+
+    # ------------------------------------------------------------ 六棱台帽
+    def _on_crown_changed(self, _index: int) -> None:
+        key = self.cb_crown.currentData()
+        preset = CROWN_PRESETS.get(key) if key else None
+        if not preset:
+            return
+        pose_idx = self.cb_pose.findData("board")
+        if pose_idx >= 0:
+            self.cb_pose.setCurrentIndex(pose_idx)
+        self.cb_tool.setCurrentText("driver")
+        family = str(self.cb_family.currentData() or "aruco4x4_50")
+        path = crown_board_file(key, family) or str(
+            preset.get("board_file") or "")
+        self.ed_board.setText(path)
+
+    def _on_family_changed(self, _index: int) -> None:
+        """选中的六棱台帽跟随标记家族切换对应字典的 Board 文件。"""
+        key = self.cb_crown.currentData()
+        if not key or key not in CROWN_PRESETS:
+            return
+        family = str(self.cb_family.currentData() or "aruco4x4_50")
+        path = crown_board_file(key, family)
+        if path:
+            self.ed_board.setText(path)
+
+    def _sync_crown_combo(self) -> None:
+        """Board 路径与内置帽版本任一字典版本一致时选中该角度，否则自定义。"""
+        current = self._norm_path(self.ed_board.text())
+        idx = 0
+        if current:
+            for i in range(1, self.cb_crown.count()):
+                key = self.cb_crown.itemData(i)
+                preset = CROWN_PRESETS.get(key) if key else None
+                if not preset:
+                    continue
+                files = set((preset.get("board_files") or {}).values())
+                if preset.get("board_file"):
+                    files.add(preset["board_file"])
+                if any(self._norm_path(f) == current for f in files if f):
+                    idx = i
+                    break
+        self.cb_crown.blockSignals(True)
+        self.cb_crown.setCurrentIndex(idx)
+        self.cb_crown.blockSignals(False)
+
+    @staticmethod
+    def _norm_path(path) -> str:
+        text = str(path or "").strip()
+        if not text:
+            return ""
+        try:
+            from scope.marker_tool import workspace_root
+            p = Path(text)
+            if not p.is_absolute():
+                p = workspace_root() / p
+            return os.path.normcase(os.path.normpath(str(p.resolve())))
+        except Exception:                             # noqa: BLE001
+            return os.path.normcase(os.path.normpath(text))
 
     # ------------------------------------------------------------ 路径
     def _pick_board(self) -> None:
@@ -334,6 +465,7 @@ class MarkerDialog(QDialog):
                 self.ed_board.text() or ".")), "JSON (*.json)")
         if path:
             self.ed_board.setText(path)
+            self._sync_crown_combo()
 
     def _pick_intrinsics(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

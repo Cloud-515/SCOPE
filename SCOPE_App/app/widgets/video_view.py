@@ -1,6 +1,10 @@
 """视频画布：显示带叠加层的画面，等比缩放居中。"""
 from __future__ import annotations
 
+import time
+
+import cv2
+import numpy as np
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
@@ -19,7 +23,11 @@ class VideoView(QWidget):
     def __init__(self, placeholder: str = "未开始检测", parent=None) -> None:
         super().__init__(parent)
         self._img: QImage | None = None
+        self._bgr_ref = None              # 保持 QImage 引用的像素缓冲存活
+        self._src_size: tuple[int, int] | None = None
         self._scale = 1.0
+        self.last_set_ms = 0.0            # 最近一次 set_frame 耗时（诊断用）
+        self.last_paint_ms = 0.0          # 最近一次 paintEvent 耗时（诊断用）
         self._placeholder = placeholder
         self._state_text = ""
         self._state_color = theme.DIM
@@ -33,7 +41,31 @@ class VideoView(QWidget):
     def set_frame(self, bgr) -> None:
         if bgr is None:
             return
-        self._img = bgr_to_qimage(bgr)
+        t_set0 = time.perf_counter()
+        if getattr(bgr, "ndim", 2) == 2:
+            self._src_size = (int(bgr.shape[1]), int(bgr.shape[0]))
+            self._img = bgr_to_qimage(bgr)
+            self._bgr_ref = None
+        else:
+            # 画布是全分辨率（如 2448x2048），直接 QImage 深拷贝 + 每帧
+            # Smooth 缩放会把 UI 线程拖到 >33ms，引擎只能背压丢帧。这里先按
+            # 控件尺寸预缩小（只缩不放），再零拷贝包成 QImage。
+            h, w = int(bgr.shape[0]), int(bgr.shape[1])
+            self._src_size = (w, h)
+            aw, ah = max(1, self.width()), max(1, self.height())
+            scale = min(aw / max(1, w), ah / max(1, h))
+            if scale < 0.999:
+                tw = max(2, int(round(w * scale)))
+                th = max(2, int(round(h * scale)))
+                arr = cv2.resize(bgr, (tw, th),
+                                 interpolation=cv2.INTER_AREA)
+            else:
+                arr = np.ascontiguousarray(bgr)
+            self._bgr_ref = arr
+            hh, ww = int(arr.shape[0]), int(arr.shape[1])
+            self._img = QImage(arr.data, ww, hh, int(arr.strides[0]),
+                               QImage.Format_BGR888)
+        self.last_set_ms = (time.perf_counter() - t_set0) * 1000.0
         # 有新帧就说明画面是实时的，清掉“已停止/断流”角标
         self._state_text = ""
         self._state_age = None
@@ -60,12 +92,16 @@ class VideoView(QWidget):
         if placeholder is not None:
             self._placeholder = placeholder
         self._img = None
+        self._bgr_ref = None
+        self._src_size = None
         self._state_text = ""
         self._state_age = None
         self._state_key = None
         self.update()
 
     def image_size(self) -> tuple[int, int]:
+        if self._src_size is not None:
+            return self._src_size
         if self._img is None:
             return (0, 0)
         return (self._img.width(), self._img.height())
@@ -75,11 +111,13 @@ class VideoView(QWidget):
 
     # ------------------------------------------------------------ 绘制
     def paintEvent(self, event) -> None:                       # noqa: N802
+        t_paint0 = time.perf_counter()
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#0A0E14"))
         if self._img is None or self._img.isNull():
             painter.setPen(QColor("#9AA5B1"))
             painter.drawText(self.rect(), Qt.AlignCenter, self._placeholder)
+            self.last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
             return
         area = self.rect()
         iw, ih = self._img.width(), self._img.height()
@@ -92,9 +130,13 @@ class VideoView(QWidget):
         painter.drawRect(x, y, w - 1, h - 1)
         # 左上角标注当前视图与分辨率，方便值班时确认看到的画面来源
         painter.setPen(QColor("#C9D6E3"))
-        painter.drawText(x + 8, y + 16, f"{iw}×{ih}  {self._scale * 100:.0f}%")
+        sw, sh = self._src_size or (iw, ih)
+        shown_scale = (w / sw) if sw > 0 else self._scale
+        painter.drawText(x + 8, y + 16,
+                         f"{sw}×{sh}  {shown_scale * 100:.0f}%")
         if self._state_text:
             self._draw_state_note(painter, QRect(x, y, w, h))
+        self.last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
 
     def _draw_state_note(self, painter: QPainter, area: QRect) -> None:
         """画面顶部居中的状态角标，明确告诉值班员“这不是实时画面”。"""

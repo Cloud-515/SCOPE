@@ -80,7 +80,7 @@ class StepRow(QFrame):
         if not view.enabled:
             text, role, color = "停用", "skip", theme.IDLE
         elif view.tolerated:
-            text, role, color = "容差", "warn", theme.WARN
+            text, role, color = "延后完成", "warn", theme.WARN
         elif view.late:
             text, role, color = "补做", "late", theme.WARN
         else:
@@ -121,17 +121,23 @@ class StepRow(QFrame):
         elif view.enabled and view.status == "ok" and view.elapsed > 0:
             parts.append(f"用时 {view.elapsed:.1f}s")
         if view.late:
-            parts.append("容差补做中")
+            parts.append("延后补做中")
         elif view.tolerated:
-            parts.append("容差到期记 NG")
+            parts.append("延后到期记 NG")
         if self._tags:
             parts.insert(0, self._tags)
         if (getattr(view, "source", "")
                 and str(getattr(view, "fusion", "primary")) != "primary"):
             parts.insert(0, f"[{view.source}]")
-        self.detail.setText("  ·  ".join(parts))
-        self.name.setStyleSheet(
-            f"background:transparent;color:{theme.TEXT if view.enabled else theme.DIM};")
+        detail_text = "  ·  ".join(parts)
+        if detail_text != getattr(self, "_last_detail", None):
+            self._last_detail = detail_text
+            self.detail.setText(detail_text)
+        name_style = (f"background:transparent;"
+                      f"color:{theme.TEXT if view.enabled else theme.DIM};")
+        if name_style != getattr(self, "_last_name_style", None):
+            self._last_name_style = name_style
+            self.name.setStyleSheet(name_style)
 
     def set_selected(self, selected: bool) -> None:
         bg = "#EAF2FF" if selected else "transparent"
@@ -214,7 +220,7 @@ class StepPanel(QWidget):
             if not step.required:
                 tags.append("可选")
             if step.tolerance.enabled:
-                tags.append("容差")
+                tags.append("可延后")
             row = StepRow(i, view, "/".join(tags))
             row.seq = i
             row.clicked.connect(self._on_row_clicked)
@@ -228,7 +234,7 @@ class StepPanel(QWidget):
             self.list_layout.addWidget(empty)
         self.list_layout.addStretch(1)
         self.card.set_sub(f"{recipe.name} v{recipe.version} · r{recipe.revision} · "
-                          "顺序/容差在「配方」页编辑")
+                          "顺序和延后完成在「配方」页编辑")
         self._recipe = recipe
         self._selected = ""
         self.btn_manual.set_step(0)
@@ -274,24 +280,62 @@ class StepPanel(QWidget):
         label = DETECTOR_SPECS.get(step.detector, {}).get("label", step.detector)
         gate = step.gate
         tol = step.tolerance
+        gate_text = {
+            "at_start": "一开始就检查",
+            "after_step": "等指定工步完成后",
+            "after_progress": "等指定工步达到进度后",
+            "after_any_prev": "前面任一步完成后",
+            "after_all_prev": "前面所有步骤都完成后",
+            "manual": "人工确认后开始",
+        }.get(str(gate.mode), "未知设置")
+        if gate.after:
+            target = recipe.step_by_id(gate.after)
+            wait_name = target.action_name() if target else gate.after
+            gate_text += f"（等待：{wait_name}）"
+        if gate.fallback_s:
+            gate_text += f"，等待超过 {gate.fallback_s:.0f} 秒自动继续"
+        complete_label = {
+            "coverage": "覆盖比例",
+            "ratio": "面积比例",
+            "count_changed": "发生变化的目标数",
+            "threshold": "达到数值阈值",
+        }.get(str(step.complete.mode), "未知设置")
+        need = float(step.complete.need)
+        if step.complete.mode in ("coverage", "ratio"):
+            complete_text = f"{complete_label}达到 {need * 100:.0f}%"
+        else:
+            complete_text = f"{complete_label}达到 {need:g}"
         tol_text = "关闭"
         if tol.enabled:
-            keep = tol.keep_until or "本轮结束"
-            tol_text = (f"超时 +{tol.grace_s:.0f}s 放行，补做截止 {keep}，"
-                        f"到期{'阻塞' if tol.on_expire == 'block' else '继续'}")
+            keep_name = "本轮结束"
+            if tol.keep_until:
+                target = recipe.step_by_id(tol.keep_until)
+                keep_name = target.action_name() if target else tol.keep_until
+            expire = "允许后续继续，之后可补做" if tol.on_expire == "continue"                 else "继续等待，后续不开始"
+            tol_text = (f"最多晚 {tol.grace_s:.0f} 秒；最晚补做到「{keep_name}」；"
+                        f"到期后{expire}")
+        views = [str(v) for v in (getattr(step, "views", None) or []) if str(v)]
+        fusion = str(getattr(step, "fusion", "primary") or "primary")
         lines = [f"{step.display_name(recipe.steps.index(step) + 1)}",
                  f"状态：{'启用' if step.enabled else '停用'} · "
-                 f"{'必需' if step.required else '可选'}",
-                 f"检测器：{step.detector}（{label}）",
-                 f"ROI：{', '.join(step.roi_refs) or '未指定'}",
-                 f"视角：{', '.join(getattr(step, 'views', None) or []) or '主相机'}"
-                 f" · 融合 {getattr(step, 'fusion', 'primary')}",
-                 f"解锁：{gate.mode}" +
-                 (f"（依赖 {gate.after}）" if gate.after else "") +
-                 (f"，兜底 {gate.fallback_s:.0f}s" if gate.fallback_s else ""),
-                 f"判定：{step.complete.mode} ≥ {step.complete.need}",
-                 f"容差：{tol_text}",
-                 f"超时：{step.timeout_s:.0f}s", ""]
+                 f"{'必须完成' if step.required else '可选'}",
+                 f"检测方式：{label}",
+                 f"检测区域：{', '.join(step.roi_refs) or '未指定'}",
+                 f"使用相机：{', '.join(views) or '主相机'}",
+                 f"开始条件：{gate_text}",
+                 f"完成条件：{complete_text}",
+                 f"允许延后完成：{tol_text}",
+                 f"限时：{step.timeout_s:.0f} 秒", ""]
+        if len(views) > 1 or fusion != "primary":
+            fusion_label = {
+                "primary": "只用主相机",
+                "any": "任一相机完成即可",
+                "all": "所有相机都要完成",
+                "quorum": "至少指定数量的相机完成",
+                "items_any": "按检测部位合并（任一相机看到即可）",
+                "items_all": "按检测部位合并（所有相机都要看到）",
+            }.get(fusion, fusion)
+            lines.insert(5, f"多相机判定：{fusion_label}")
         specs = DETECTOR_SPECS.get(step.detector, {}).get("params", [])
         shown = set()
         for spec in specs:

@@ -152,10 +152,79 @@ def test_detector_roles() -> None:
     check("非法 role 归一为 off", d.marker_role == "off")
 
 
+def test_marker_tip_step() -> None:
+    print("\n[3] 电批批头定位工步（marker_tip 信号 / 连续识别时长）")
+    from types import SimpleNamespace
+    step = SimpleNamespace(
+        id="s1", detector="marker_tip", enabled=True,
+        params={"hold_s": 0.3, "require_stable": 0},
+        complete=SimpleNamespace(mode="threshold", need=1.0))
+    pipe = object.__new__(ScopePipeline)
+    pipe.plan = [step]
+    pipe.assigned_steps = {"s1"}
+    pipe.marker = SimpleNamespace(apply_to={"marker_tip"}, role="shadow")
+    pipe.cfg = SimpleNamespace(marker={"only_active": True})
+    pipe._marker_loc = None
+    pipe._marker_step_since = {}
+
+    check("marker_tip 激活时才跑标记定位",
+          bool(pipe._marker_applies({"marker_tip"}))
+          and not bool(pipe._marker_applies(set())))
+    pipe._marker_loc = SimpleNamespace(
+        ok=True, state="ok", tip_px=(320.0, 210.0), ids=[0, 1, 2],
+        stable=False, reason="")
+    s0 = pipe._build_signals([], [], [], 0.0, only_steps={"s1"}, t=10.0)["s1"]
+    s1 = pipe._build_signals([], [], [], 0.0, only_steps={"s1"}, t=10.15)["s1"]
+    s2 = pipe._build_signals([], [], [], 0.0, only_steps={"s1"}, t=10.3)["s1"]
+    check("首帧未直接完成（hold_s=0.3）", not s0["done"])
+    check("半程 progress≈0.5", abs(s1["progress"] - 0.5) < 0.05,
+          f"{s1['progress']:.3f}")
+    check("持续识别到 0.3s 后完成", bool(s2["done"]), str(s2))
+    check("detail 带原始帧批头坐标",
+          "批头 (320,210) px" in s2["detail"], s2["detail"])
+    pipe._marker_loc = SimpleNamespace(
+        ok=False, state="lost", tip_px=None, ids=[], stable=False,
+        reason="未检测到标记")
+    s3 = pipe._build_signals([], [], [], 0.0, only_steps={"s1"}, t=10.5)["s1"]
+    check("丢失后进度归零", not s3["done"] and s3["progress"] == 0.0,
+          s3["detail"])
+    check("detail 说明未识别", "未识别到批头" in s3["detail"], s3["detail"])
+    check("丢失后重新计时", "s1" not in pipe._marker_step_since)
+
+
+def test_recipe_config() -> None:
+    print("\n[4] 电批批头识别配方（RP02 + ST01 相机标记配置）")
+    from scope.config.store import ConfigStore
+    from scope.config.schema import DETECTOR_SPECS
+    store = ConfigStore(os.path.join(ROOT, "config"))
+    recipe = store.load_recipe("RP02")
+    station = store.load_station("ST01")
+    calib = store.load_calibration("CL01")
+    check("检测方式表含 marker_tip", "marker_tip" in DETECTOR_SPECS)
+    check("RP02 存在且含 marker_tip 工步",
+          recipe is not None and any(
+              s.enabled and s.detector == "marker_tip" for s in recipe.steps))
+    if recipe is None or station is None or calib is None:
+        return
+    errors = [i for i in store.validate(station, recipe, calib)
+              if i.level == "error"]
+    check("RP02/ST01 配置校验无 error", not errors,
+          "; ".join(i.message for i in errors[:3]))
+    marker = dict(getattr(station.primary_camera(), "marker", {}) or {})
+    check("ST01 相机已启用标记定位", bool(marker.get("enable")))
+    check("ST01 标记配置为 45° AprilTag 36h11",
+          str(marker.get("family") or "") == "apriltag36h11"
+          and str(marker.get("board_file") or "").endswith(
+              "driver_crown_board_45deg_apriltag36h11.json"),
+          f"{marker.get('family')} / {marker.get('board_file')}")
+
+
 def main() -> int:
     print(f"OpenCV {cv2.__version__}")
     test_pipeline_glue()
     test_detector_roles()
+    test_marker_tip_step()
+    test_recipe_config()
     print()
     if FAILS:
         print(f"MARKER INTEGRATION: FAIL ({len(FAILS)} 项)")

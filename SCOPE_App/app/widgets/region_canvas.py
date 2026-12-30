@@ -423,8 +423,7 @@ class RegionCanvas(QWidget):
             p.setPen(QColor(theme.DIM))
             p.setFont(theme.ui_font(11))
             p.drawText(10, self.height() - 10,
-                       "拖体移动  拖柄缩放  空白新建  点黄虚线=选作业区  "
-                       "Ctrl/Alt+拖=作业区/排除区  滚轮缩放  中键平移")
+                       "拖框编辑 · 滚轮缩放 · 中键平移 · 点「?」查看全部")
         else:
             p.setPen(QColor(theme.DIM))
             p.drawText(self.rect(), Qt.AlignCenter, "尚未加载参考帧")

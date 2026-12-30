@@ -29,7 +29,7 @@ from scope.marker_tool import (  # noqa: E402
     PoseSample, PoseStabilizer, TipDwellTracker, ToolBoard, ToolBoardMarker,
     _CornerSmoother, build_board,
     family_info, generate_marker, is_top_facing_corners,
-    marker_with_quiet_zone, validate_board,
+    marker_normal, marker_with_quiet_zone, validate_board,
 )
 
 OUT = os.path.join(ROOT, "out", "marker_selftest")
@@ -655,10 +655,114 @@ def test_crown_board(tmp: str) -> None:
                   - 26.375) < 0.01
           and abs(side.center_mm[2] - 11.0418) < 0.01,
           str(side.center_mm) if side else "missing")
+    # 斜面角 60° 的物理外法线 = (sin60, 0, cos60)；法线倾角应是 30° 而非 60°
+    n_side = marker_normal(side.corners_mm)
+    check("60° 侧码法线 = 物理斜面外法线 (30° 倾角)",
+          float(np.linalg.norm(n_side
+                               - np.array([math.sin(math.radians(60.0)),
+                                           0.0,
+                                           math.cos(math.radians(60.0))])))
+          < 1e-5, str(n_side))
+    check("60° 侧码上边指向顶面",
+          float(side.corners_mm[0][2]) > float(side.center_mm[2])
+          if side is not None else False)
     path = board.save(os.path.join(tmp, "crown_board.json"))
     loaded = ToolBoard.load(path)
     check("保存后可重新加载", loaded.ids == list(range(7)))
     check("几何校验无 error", not loaded.warnings, str(loaded.warnings))
+
+
+def test_board_tip_offset(tmp: str) -> None:
+    print("\n[13c] 六棱台帽 Board + 批头尖端偏移（tip_offset_mm）")
+    from gen_tool_board import build_crown_board
+    w, h, f = 1920, 1080, 1663.0
+    intr = Intrinsics(w, h, f, f, w / 2.0, h / 2.0,
+                      np.zeros(5), calibrated=True, source="selftest")
+    board = build_crown_board(
+        "aruco4x4_50", 65.5, 40.0, 52.0, 14.5, 23.0, 1, 0)
+    path = board.save(os.path.join(tmp, "crown_tip_offset.json"))
+    tilt = np.radians(35.0)
+    eye = np.array([650 * np.sin(tilt), 0.0, 650 * np.cos(tilt)])
+    rot, t = look_at(eye, (0.0, 0.0, 8.0))
+    bgr, _ = _board_scene(intr, board, rot, t)
+
+    origin_px = project(intr, np.eye(3), np.zeros(3), [t])[0]
+    tip_mm = 40.0
+    true_tip = project(
+        intr, np.eye(3), np.zeros(3),
+        [t + rot @ np.array([0.0, 0.0, -tip_mm])])[0]
+    check("批头尖与帽底原点在画面上明显分离",
+          float(np.linalg.norm(true_tip - origin_px)) > 30.0,
+          f"{float(np.linalg.norm(true_tip - origin_px)):.1f}px")
+    for offset, target, label in ((0.0, origin_px, "0=原点"),
+                                  (tip_mm, true_tip, "40mm=批头尖")):
+        loc = make_localizer(
+            intr, pose="board", board_file=path, edge_mm=0.0,
+            tip_offset_mm=offset, min_edge_px=15.0, board_confirm_hits=0,
+            stable_enabled=False)
+        res = loc.locate(bgr)
+        check(f"Board 偏移 {label} 出位姿", bool(res.ok), res.reason)
+        if res.ok and res.tip_px is not None:
+            err = float(np.linalg.norm(np.asarray(res.tip_px) - target))
+            check(f"Board 偏移 {label} 尖端误差 < 3px", err < 3.0,
+                  f"{err:.2f}px")
+
+
+def test_board_partial_fallback(tmp: str) -> None:
+    print("\n[13d] Board 部分检出：最少2码回退 / 跟踪框不缩水 / ROI 放大补码")
+    from gen_tool_board import build_crown_board
+    board = build_crown_board(
+        "aruco4x4_50", 65.5, 40.0, 45.0, 12.0, 23.0, 1, 0)
+    path = board.save(os.path.join(tmp, "crown_partial.json"))
+    w, h, f = 1280, 720, 1000.0
+    intr = Intrinsics(w, h, f, f, w / 2.0, h / 2.0,
+                      np.zeros(5), calibrated=True, source="selftest")
+
+    def mk(mid, x, y):
+        pts = np.array([[x, y], [x + 40, y], [x + 40, y + 40],
+                        [x, y + 40]], np.float32)
+        return DetectedMarker(
+            id=mid, corners=pts, edge_avg_px=40.0, edge_min_px=40.0,
+            edge_max_px=40.0, center=(x + 20.0, y + 20.0))
+
+    loc = make_localizer(
+        intr, pose="board", board_file=path, edge_mm=0.0,
+        tip_offset_mm=0.0, board_min_markers=2, board_confirm_hits=0)
+    m1, m2 = mk(1, 100, 100), mk(2, 200, 100)
+    check("Board 只检出 1 个码需要回退", loc._needs_fallback([m1]))
+    check("Board 检出 2 个码不再回退", not loc._needs_fallback([m1, m2]))
+    loc._track_box = (0.0, 0.0, 300.0, 300.0)
+    loc._update_track([m1])
+    bx = loc._track_box
+    check("部分检出后跟踪框不缩水",
+          bx is not None and bx[2] - bx[0] >= 300.0
+          and bx[3] - bx[1] >= 300.0, str(bx))
+
+    loc2 = make_localizer(
+        intr, pose="board", board_file=path, edge_mm=0.0,
+        tip_offset_mm=0.0, board_min_markers=2, board_confirm_hits=0)
+    loc2._track_box = (0.0, 0.0, 300.0, 300.0)
+    now = time.monotonic()
+    loc2._tracks[2] = {
+        "corners": m2.corners.copy(), "edge": 40.0,
+        "last_seen": now, "last_detected": now, "tracked_frames": 0}
+    calls = {"zoom": 0, "exclude": None}
+    loc2._detect_with_fallback = (
+        lambda gray, ox=0, oy=0, allow_fallback=True,
+        min_edge_px=None: [m1])
+
+    def fake_zoom(gray, now_, exclude_ids=None):
+        calls["zoom"] += 1
+        calls["exclude"] = set(exclude_ids or ())
+        return [m2] if 2 not in calls["exclude"] else []
+
+    loc2._detect_zoom = fake_zoom
+    out = loc2._detect_near(np.zeros((h, w, 3), np.uint8))
+    check("ROI 部分检出后自动放大补码",
+          calls["zoom"] >= 1 and {int(m.id) for m in out} == {1, 2},
+          str([m.id for m in out]))
+    check("放大重试排除已检出 ID", calls["exclude"] == {1},
+          str(calls["exclude"]))
 
 
 def test_pose_continuity() -> None:
@@ -814,6 +918,8 @@ def main() -> int:
         test_board_continuity_roll()
         test_board_validator(tmp)
         test_crown_board(tmp)
+        test_board_tip_offset(tmp)
+        test_board_partial_fallback(tmp)
         test_optical_flow(tmp)
     finally:
         pass

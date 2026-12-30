@@ -77,7 +77,7 @@ def test_primary_resolution(store, recipe, calib) -> None:
     station.recipe_id = recipe.id
     texts = issue_texts(store.validate(station, recipe, calib))
     assert not any("CAM1" in t and "corners" in t for t in texts), texts
-    assert not any("没有 ROI 组 corners" in t for t in texts), texts
+    assert not any("没有检测区域组 corners" in t for t in texts), texts
     print("  primary CAM2: CAM1 corners not checked")
 
     station.cameras[0].role = "primary"
@@ -115,7 +115,7 @@ def test_bad_quad(store, recipe) -> None:
     station.calibration_id = bad.id
     station.recipe_id = recipe.id
     texts = issue_texts(store.validate(station, recipe, bad))
-    assert any("main_board" in t and "4 个点" in t for t in texts), texts
+    assert any("整板检测区域" in t and "4 个点" in t for t in texts), texts
 
     try:
         RoiConfig(bad.to_roi_dict("CAM1"))
@@ -130,7 +130,7 @@ def test_empty_group(recipe) -> None:
     calib = Calibration(id="T4", name="empty", views=[
         make_view("CAM1", [board(), RoiGroup("corners", "zones", [])])])
     texts = issue_texts(validate_recipe(recipe, calib, primary_view_id="CAM1"))
-    assert any("ROI 组 corners 是空的" in t for t in texts), texts
+    assert any("检测区域组 corners 是空的" in t for t in texts), texts
     print("  empty group reported OK")
 
 

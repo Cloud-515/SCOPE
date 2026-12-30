@@ -173,6 +173,15 @@ class SceneTracker:
         self._orb = cv2.ORB_create(1200)
         self._bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         self._ref_kp, self._ref_desc = self._orb.detectAndCompute(self.ref_gray, None)
+        # 失锁重定位用更便宜的一路 ORB：再降采样 0.5，特征上限 600，
+        # 避免跟踪丢失期间每帧 80~110ms 的 ORB 直接配准卡住检测循环。
+        self._direct_scale = 0.5
+        self._orb_direct = cv2.ORB_create(600)
+        self._bf_direct = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        self._ref_direct_kp, self._ref_direct_desc = \
+            self._compute_direct_ref()
+        self._last_direct_t = -1e9
+        self.reanchor_lost_interval_s = 0.15
 
         self._lk_params = dict(
             winSize=(win_size, win_size),
@@ -199,6 +208,33 @@ class SceneTracker:
             gray = cv2.resize(gray, self.ref_size, interpolation=cv2.INTER_AREA)
         return gray
 
+    def warmup(self) -> None:
+        """预热首次调用的角点检测 / LK / RANSAC / ORB 直配，不改跟踪状态。
+
+        冷启动后第一帧之后的 LK 与首轮 ORB 直配曾出现 70~300ms 的一次性
+        抖动；在流水线构建完成时先空跑一遍代码路径，把这次开销移出实时循环。
+        """
+        try:
+            base = self.ref_gray
+            if base is None or base.size == 0:
+                return
+            pts = self._detect_points(base)
+            if pts is not None and len(pts) >= self.min_inliers:
+                shifted = np.ascontiguousarray(np.roll(base, 2, axis=1))
+                try:
+                    cv2.calcOpticalFlowPyrLK(
+                        base, shifted, pts, None, **self._lk_params)
+                except cv2.error:
+                    pass
+                try:
+                    self._estimate_model(pts, pts + np.float32(2.0),
+                                         self.ransac_threshold)
+                except cv2.error:
+                    pass
+            self._estimate_direct(base)
+        except Exception:                             # noqa: BLE001
+            pass
+
     def _detect_points(self, gray: np.ndarray) -> np.ndarray | None:
         """在当前帧上检测角点（返回当前帧坐标）。
 
@@ -217,6 +253,14 @@ class SceneTracker:
             return None
         return (pts.reshape(-1, 2) / self.detect_scale).astype(np.float32)
 
+    def _compute_direct_ref(self):
+        s = float(self._direct_scale)
+        ref_small = self.ref_gray
+        if abs(s - 1.0) > 1e-6:
+            ref_small = cv2.resize(self.ref_gray, None, fx=s, fy=s,
+                                   interpolation=cv2.INTER_AREA)
+        return self._orb_direct.detectAndCompute(ref_small, None)
+
     def reset(self, frame_bgr: np.ndarray | None = None) -> None:
         """把当前帧当作新的参考帧重新开始跟踪。"""
         if frame_bgr is not None:
@@ -224,6 +268,8 @@ class SceneTracker:
             self.ref_gray = self._prepare(frame_bgr)
             self.ref_size = (self.ref_gray.shape[1], self.ref_gray.shape[0])
             self._ref_kp, self._ref_desc = self._orb.detectAndCompute(self.ref_gray, None)
+            self._ref_direct_kp, self._ref_direct_desc = \
+                self._compute_direct_ref()
         self.matrix = (
             np.eye(2, 3, dtype=np.float64) if self.model == MODEL_SIMILARITY
             else np.eye(3, dtype=np.float64)
@@ -249,21 +295,39 @@ class SceneTracker:
         return M, (0 if inl is None else int(inl.sum()))
 
     def _estimate_direct(self, gray: np.ndarray):
-        """用 ORB 直接估计 (当前 <- 参考帧)。"""
-        if self._ref_desc is None:
+        """用 ORB 直接估计 (当前 <- 参考帧)；内部在 0.5 倍图上配准再还原。
+
+        跟踪丢失时它会被反复调用，全分辨率 ORB 检测+匹配 80~110ms/次会把
+        检测循环拖垮；降采样后速度约为原来的 1/3~1/4，矩阵再映射回跟踪坐标。
+        """
+        if self._ref_direct_desc is None:
             return None, 0
-        kp, desc = self._orb.detectAndCompute(gray, None)
-        if desc is None or len(kp) < 15:
+        s = float(self._direct_scale)
+        small = gray
+        if abs(s - 1.0) > 1e-6:
+            small = cv2.resize(gray, None, fx=s, fy=s,
+                               interpolation=cv2.INTER_AREA)
+        kp, desc = self._orb_direct.detectAndCompute(small, None)
+        if desc is None or len(kp) < 12:
             return None, 0
-        matches = self._bf.match(self._ref_desc, desc)
-        if len(matches) < 12:
+        matches = self._bf_direct.match(self._ref_direct_desc, desc)
+        if len(matches) < 10:
             return None, 0
-        matches = sorted(matches, key=lambda m: m.distance)[:400]
-        ref_pts = np.float32([self._ref_kp[m.queryIdx].pt for m in matches])
+        matches = sorted(matches, key=lambda m: m.distance)[:300]
+        ref_pts = np.float32([self._ref_direct_kp[m.queryIdx].pt for m in matches])
         cur_pts = np.float32([kp[m.trainIdx].pt for m in matches])
-        M, n_inl = self._estimate_model(ref_pts, cur_pts, 3.0)
-        if M is None or not _sane_step(M, np.eye(2, 3) if M.shape[0] == 2 else np.eye(3)):
+        M, n_inl = self._estimate_model(ref_pts, cur_pts,
+                                        max(2.0, 3.0 * s))
+        eye = np.eye(2, 3) if M is not None and M.shape[0] == 2 else np.eye(3)
+        if M is None or not _sane_step(M, eye):
             return None, 0
+        if abs(s - 1.0) > 1e-6:
+            sm = np.array([[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]])
+            inv = np.array([[1.0 / s, 0.0, 0.0], [0.0, 1.0 / s, 0.0],
+                            [0.0, 0.0, 1.0]])
+            M = inv @ _as3x3(M) @ sm
+            if self.model == MODEL_SIMILARITY:
+                M = M[:2]
         return M, n_inl
 
     def update(self, frame_bgr: np.ndarray) -> TrackResult:
@@ -311,12 +375,18 @@ class SceneTracker:
                             inliers = n_inl
                             new_pts = dst
 
-        # 2) 周期锚定 / 失锁重定位
+        # 2) 周期锚定 / 失锁重定位（失锁期间按时间节流，不再每帧跑 ORB）
         self.frame_index += 1
-        need_anchor = (not ok and self.fail_streak >= self.lost_patience) or (
-            self.reanchor_interval > 0 and self.frame_index % self.reanchor_interval == 0
-        )
+        now_mono = time.monotonic()
+        lost_due = (not ok and self.fail_streak >= self.lost_patience
+                    and (now_mono - self._last_direct_t)
+                    >= self.reanchor_lost_interval_s)
+        periodic = (self.reanchor_interval > 0
+                    and self.frame_index % self.reanchor_interval == 0
+                    and (now_mono - self._last_direct_t) >= 0.05)
+        need_anchor = lost_due or periodic
         if need_anchor:
+            self._last_direct_t = now_mono
             direct, n_inl = self._estimate_direct(gray)
             if direct is not None and n_inl >= self.min_inliers:
                 ref_matrix = matrix if ok else self.matrix

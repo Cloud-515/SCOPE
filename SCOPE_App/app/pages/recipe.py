@@ -15,11 +15,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                               QInputDialog, QLabel, QLayout, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QScrollArea,
-                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                               QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QHBoxLayout, QInputDialog, QLabel, QLayout,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QMessageBox, QPlainTextEdit, QPushButton,
+                               QScrollArea, QSpinBox, QSplitter, QVBoxLayout,
+                               QWidget)
 
 from scope.config import (DETECTOR_SPECS, SCHEMA_VERSION, CompleteRule, GateRule,
                           Recipe, StepDef, ToleranceRule, default_params,
@@ -29,7 +30,7 @@ from scope.config.store import RecipeConflict
 from scope.runtime import log_exception
 
 from .. import theme
-from ..widgets.common import Card, hline
+from ..widgets.common import Card, HintBanner, hline
 
 # 检测器 -> 默认 ROI 组 / 完成判据
 DETECTOR_DEFAULTS = {
@@ -38,6 +39,7 @@ DETECTOR_DEFAULTS = {
     "edge_sticker": ("ratio", 1.0, ["long_sticker"]),
     "weld_mark": ("ratio", 0.9, ["weld_rings"]),
     "dust_coverage": ("coverage", 0.85, ["main_board"]),
+    "marker_tip": ("threshold", 1.0, []),
 }
 PHASE_DEFAULTS = {
     "corner_shim": "装配",
@@ -45,17 +47,35 @@ PHASE_DEFAULTS = {
     "edge_sticker": "装配",
     "weld_mark": "检验",
     "dust_coverage": "清洁",
+    "marker_tip": "定位",
 }
 
 GATE_LABELS = [
-    ("at_start", "开始时即评估"),
-    ("after_step", "前序工步完成后"),
-    ("after_progress", "前序达到进度后"),
-    ("after_any_prev", "任一前序完成后"),
-    ("after_all_prev", "全部前序完成后"),
-    ("manual", "仅手动放行"),
+    ("at_start", "一开始就检查"),
+    ("after_step", "等指定工步完成后"),
+    ("after_progress", "等指定工步达到进度后"),
+    ("after_any_prev", "前面任一步完成后"),
+    ("after_all_prev", "前面所有步骤都完成后"),
+    ("manual", "人工确认后开始"),
 ]
-TOL_LABELS = [("continue", "放行后续并保留补做"), ("block", "继续阻塞等待")]
+COMPLETE_LABELS = {
+    "coverage": "覆盖率",
+    "ratio": "比例",
+    "count_changed": "变化目标数",
+    "threshold": "数值阈值",
+}
+FUSION_LABELS = {
+    "primary": "只用主相机",
+    "any": "任一相机完成即可",
+    "all": "所有相机都要完成",
+    "quorum": "至少指定数量的相机完成",
+    "items_any": "按检测部位合并（任一相机看到即可）",
+    "items_all": "按检测部位合并（所有相机都要看到）",
+}
+TOL_LABELS = [
+    ("continue", "允许后续继续，之后可补做"),
+    ("block", "继续等待，后续不开始"),
+]
 STATUS_LABELS = [("draft", "草稿"), ("active", "生效"), ("archived", "归档")]
 
 
@@ -106,7 +126,7 @@ class RecipePage(QWidget):
         h = QHBoxLayout(bar)
         h.setContentsMargins(10, 6, 10, 6)
         h.setSpacing(6)
-        h.addWidget(QLabel("配方"))
+        h.addWidget(QLabel("编辑配方"))
         self.cb_recipe = QComboBox()
         self.cb_recipe.setMinimumWidth(220)
         self.cb_recipe.setToolTip(
@@ -149,12 +169,10 @@ class RecipePage(QWidget):
         v = QVBoxLayout(host)
         v.setContentsMargins(8, 8, 4, 8)
         v.setSpacing(6)
-        head = QLabel("工步顺序（拖动行调整，数组顺序即执行顺序）。"
-                      "拖动后 after_step/after_progress 依赖会按新顺序重连；"
-                      "如还有并行依赖，点「重排为顺序链」。")
-        head.setProperty("role", "dim")
-        head.setWordWrap(True)
-        v.addWidget(head)
+        v.addWidget(HintBanner(
+            "工步顺序",
+            "从上到下依次检查；拖动行可调整顺序，工步之间的等待关系会自动更新。"
+            "需要严格按顺序执行时，点下方「改为依次执行」。"))
         self.step_list = QListWidget()
         self.step_list.setDragDropMode(QAbstractItemView.InternalMove)
         self.step_list.setDefaultDropAction(Qt.MoveAction)
@@ -176,9 +194,9 @@ class RecipePage(QWidget):
             row.addWidget(btn)
         v.addLayout(row)
         row2 = QHBoxLayout()
-        btn_chain = QPushButton("重排为顺序链")
+        btn_chain = QPushButton("改为依次执行")
         btn_chain.setProperty("role", "tool")
-        btn_chain.setToolTip("把每一步的解锁改为“前一步完成后”，第一步改为开始时即评估")
+        btn_chain.setToolTip("让每一步都等上一步检查完成后才开始（第一步立即开始）")
         btn_chain.clicked.connect(self._make_chain)
         row2.addWidget(btn_chain)
         row2.addStretch(1)
@@ -197,8 +215,10 @@ class RecipePage(QWidget):
         v.setSizeConstraint(QLayout.SetMinimumSize)
 
         meta = Card("配方信息")
-        mf = QFormLayout()
-        mf.setContentsMargins(0, 0, 0, 0)
+        mg = QGridLayout()
+        mg.setContentsMargins(0, 0, 0, 0)
+        mg.setHorizontalSpacing(8)
+        mg.setVerticalSpacing(8)
         self.ed_recipe_name = QLineEdit()
         self.ed_version = QLineEdit()
         self.cb_status = QComboBox()
@@ -210,12 +230,26 @@ class RecipePage(QWidget):
         for widget in (self.ed_recipe_name, self.ed_version, self.ed_tags, self.ed_desc):
             widget.editingFinished.connect(self._on_meta_changed)
         self.cb_status.currentIndexChanged.connect(self._on_meta_changed)
-        mf.addRow("名称", self.ed_recipe_name)
-        mf.addRow("版本", self.ed_version)
-        mf.addRow("状态", self.cb_status)
-        mf.addRow("标签", self.ed_tags)
-        mf.addRow("说明", self.ed_desc)
-        meta.body.addLayout(mf)
+
+        def meta_label(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setProperty("role", "bodySm")
+            return label
+
+        mg.addWidget(meta_label("名称"), 0, 0)
+        mg.addWidget(self.ed_recipe_name, 0, 1)
+        mg.addWidget(meta_label("版本"), 0, 2)
+        mg.addWidget(self.ed_version, 0, 3)
+        mg.addWidget(meta_label("状态"), 0, 4)
+        mg.addWidget(self.cb_status, 0, 5)
+        mg.addWidget(meta_label("标签"), 1, 0)
+        mg.addWidget(self.ed_tags, 1, 1, 1, 5)
+        mg.addWidget(meta_label("说明"), 2, 0)
+        mg.addWidget(self.ed_desc, 2, 1, 1, 5)
+        mg.setColumnStretch(1, 2)
+        mg.setColumnStretch(3, 1)
+        mg.setColumnStretch(5, 1)
+        meta.body.addLayout(mg)
         v.addWidget(meta)
 
         step = Card("工步配置")
@@ -233,9 +267,10 @@ class RecipePage(QWidget):
             self.cb_detector.addItem(detector_label(key), key)
         self.cb_detector.currentIndexChanged.connect(self._on_detector_changed)
         self.ed_roi = QLineEdit()
-        self.ed_roi.setPlaceholderText("逗号分隔，例如：weld_rings")
+        self.ed_roi.setPlaceholderText("填写检测区域组名，多个用逗号分隔")
         self.chk_enabled = QCheckBox("启用")
-        self.chk_required = QCheckBox("必需（可选步不阻塞后续）")
+        self.chk_required = QCheckBox("必须完成")
+        self.chk_required.setToolTip("取消勾选后，这一步没完成也不会挡住后面的工步")
         self.sp_timeout = QDoubleSpinBox()
         self.sp_timeout.setRange(0.0, 3600.0)
         self.sp_timeout.setDecimals(1)
@@ -247,17 +282,20 @@ class RecipePage(QWidget):
         self.sp_timeout.valueChanged.connect(self._on_form_changed)
         sf.addRow("动作名称", self.ed_action)
         sf.addRow("阶段", self.ed_phase)
-        sf.addRow("检测器", self.cb_detector)
-        sf.addRow("ROI 组", self.ed_roi)
+        sf.addRow("检测方式", self.cb_detector)
+        sf.addRow("检测区域组", self.ed_roi)
         self.ed_views = QLineEdit()
-        self.ed_views.setPlaceholderText("相机 id，逗号分隔，例如 CAM1,CAM2；空=主相机")
+        self.ed_views.setPlaceholderText(
+            "相机编号，多个用逗号分隔，例如 CAM1,CAM2；留空=用主相机")
         self.cb_fusion = QComboBox()
-        self.cb_fusion.addItem("主相机（默认）", "primary")
-        self.cb_fusion.addItem("任一视角（any）", "any")
-        self.cb_fusion.addItem("全部视角（all）", "all")
-        self.cb_fusion.addItem("法定人数（quorum）", "quorum")
-        self.cb_fusion.addItem("item 并集（items_any）", "items_any")
-        self.cb_fusion.addItem("item 全视角互证（items_all）", "items_all")
+        for key, label in (
+                ("primary", "只用主相机"),
+                ("any", "任一相机完成即可"),
+                ("all", "所有相机都要完成"),
+                ("quorum", "至少指定数量的相机完成"),
+                ("items_any", "按检测部位合并 · 任一相机看到即可"),
+                ("items_all", "按检测部位合并 · 所有相机都要看到")):
+            self.cb_fusion.addItem(label, key)
         self.sp_quorum = QSpinBox()
         self.sp_quorum.setRange(1, 8)
         self.sp_quorum.setEnabled(False)
@@ -266,14 +304,15 @@ class RecipePage(QWidget):
         self.ed_views.textChanged.connect(self._update_view_hint)
         self.cb_fusion.currentIndexChanged.connect(self._on_fusion_changed)
         self.sp_quorum.valueChanged.connect(self._on_form_changed)
-        sf.addRow("识别视角", self.ed_views)
+        sf.addRow("使用相机", self.ed_views)
         row_fusion = QWidget()
         hfus = QHBoxLayout(row_fusion)
         hfus.setContentsMargins(0, 0, 0, 0)
         hfus.addWidget(self.cb_fusion, 1)
-        hfus.addWidget(QLabel("quorum"))
+        hfus.addWidget(QLabel("至少通过数"))
+        self.sp_quorum.setToolTip("至少需要几台相机通过，才判定这一步完成")
         hfus.addWidget(self.sp_quorum)
-        sf.addRow("多视角融合", row_fusion)
+        sf.addRow("多相机判定", row_fusion)
         flags = QHBoxLayout()
         flags.addWidget(self.chk_enabled)
         flags.addWidget(self.chk_required)
@@ -285,11 +324,13 @@ class RecipePage(QWidget):
         self.lbl_view_hint.setWordWrap(True)
         self.lbl_view_hint.setProperty("role", "dim")
         step.body.addWidget(self.lbl_view_hint)
-        step.body.addWidget(hline())
+        v.addWidget(step)
 
-        gate = QLabel("解锁（何时开始评估本步）")
+        cond = Card("开始与完成条件")
+        cond.add_collapse_button(True)
+        gate = QLabel("什么时候开始检查这一步")
         gate.setStyleSheet(f"color:{theme.ACCENT};background:transparent;")
-        step.body.addWidget(gate)
+        cond.body.addWidget(gate)
         gf = QFormLayout()
         gf.setContentsMargins(0, 0, 0, 0)
         self.cb_gate_mode = QComboBox()
@@ -305,29 +346,35 @@ class RecipePage(QWidget):
         self.sp_fallback.setRange(0.0, 600.0)
         self.sp_fallback.setDecimals(1)
         self.sp_fallback.setSuffix(" s")
+        self.sp_fallback.setSpecialValueText("不启用")
+        self.sp_fallback.setToolTip(
+            "前面工步一直没完成时，最多等待多少秒后自动继续；不启用=一直等待")
         self.cb_on_fallback = QComboBox()
-        self.cb_on_fallback.addItem("超时兜底放行", "unlock")
-        self.cb_on_fallback.addItem("超时继续阻塞", "block")
+        self.cb_on_fallback.addItem("自动继续检查本步", "unlock")
+        self.cb_on_fallback.addItem("继续等待，不自动继续", "block")
         for widget in (self.cb_gate_after, self.sp_gate_need, self.sp_fallback,
                        self.cb_on_fallback):
-            widget.currentIndexChanged.connect(self._on_form_changed) \
-                if isinstance(widget, QComboBox) else widget.valueChanged.connect(self._on_form_changed)
-        gf.addRow("解锁方式", self.cb_gate_mode)
-        gf.addRow("依赖工步", self.cb_gate_after)
-        gf.addRow("进度阈值", self.sp_gate_need)
-        gf.addRow("兜底", self.sp_fallback)
-        gf.addRow("兜底动作", self.cb_on_fallback)
-        step.body.addLayout(gf)
-        step.body.addWidget(hline())
+            if isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(self._on_form_changed)
+            else:
+                widget.valueChanged.connect(self._on_form_changed)
+        gf.addRow("开始条件", self.cb_gate_mode)
+        gf.addRow("等待哪一步", self.cb_gate_after)
+        gf.addRow("完成进度达到", self.sp_gate_need)
+        gf.addRow("等待超时", self.sp_fallback)
+        gf.addRow("超时后处理", self.cb_on_fallback)
+        cond.body.addLayout(gf)
+        cond.body.addWidget(hline())
 
-        comp = QLabel("完成判据")
+        comp = QLabel("怎样算完成这一步")
         comp.setStyleSheet(f"color:{theme.ACCENT};background:transparent;")
-        step.body.addWidget(comp)
+        cond.body.addWidget(comp)
         cf = QFormLayout()
         cf.setContentsMargins(0, 0, 0, 0)
         self.cb_complete_mode = QComboBox()
-        for key, label in (("coverage", "覆盖率"), ("ratio", "比例"),
-                           ("count_changed", "状态翻转个数"), ("threshold", "阈值")):
+        for key, label in (("coverage", "覆盖比例"), ("ratio", "面积比例"),
+                           ("count_changed", "发生变化的目标数"),
+                           ("threshold", "达到数值阈值")):
             self.cb_complete_mode.addItem(label, key)
         self.sp_complete_need = QDoubleSpinBox()
         self.sp_complete_need.setRange(0.0, 1000.0)
@@ -335,17 +382,18 @@ class RecipePage(QWidget):
         self.sp_complete_need.setSingleStep(0.05)
         self.cb_complete_mode.currentIndexChanged.connect(self._on_form_changed)
         self.sp_complete_need.valueChanged.connect(self._on_form_changed)
-        cf.addRow("判据", self.cb_complete_mode)
-        cf.addRow("阈值", self.sp_complete_need)
-        step.body.addLayout(cf)
-        step.body.addWidget(hline())
+        cf.addRow("判定方式", self.cb_complete_mode)
+        cf.addRow("判定值", self.sp_complete_need)
+        cond.body.addLayout(cf)
+        v.addWidget(cond)
 
-        tol = QLabel("容差（未完成也允许后续继续）")
-        tol.setStyleSheet(f"color:{theme.ACCENT};background:transparent;")
-        step.body.addWidget(tol)
+        tol_card = Card("允许延后完成")
+        tol_card.set_sub("未启用")
+        tol_card.add_collapse_button(False)
+        self.tol_card = tol_card
         tf = QFormLayout()
         tf.setContentsMargins(0, 0, 0, 0)
-        self.chk_tol = QCheckBox("启用容差")
+        self.chk_tol = QCheckBox("启用延后完成")
         self.sp_grace = QDoubleSpinBox()
         self.sp_grace.setRange(0.0, 600.0)
         self.sp_grace.setDecimals(1)
@@ -356,20 +404,23 @@ class RecipePage(QWidget):
             self.cb_on_expire.addItem(label, key)
         self.chk_tol.toggled.connect(self._on_tol_toggled)
         self.sp_grace.valueChanged.connect(self._on_form_changed)
+        self.sp_grace.valueChanged.connect(lambda *_: self._refresh_tol_sub())
         self.cb_keep_until.currentIndexChanged.connect(self._on_form_changed)
         self.cb_on_expire.currentIndexChanged.connect(self._on_form_changed)
         tf.addRow("", self.chk_tol)
-        tf.addRow("宽限", self.sp_grace)
-        tf.addRow("补做截止", self.cb_keep_until)
-        tf.addRow("到期处理", self.cb_on_expire)
-        step.body.addLayout(tf)
+        tf.addRow("宽限时间", self.sp_grace)
+        tf.addRow("最晚补做到", self.cb_keep_until)
+        tf.addRow("到期后处理", self.cb_on_expire)
+        tol_card.body.addLayout(tf)
         self.lbl_tol_hint = QLabel("")
         self.lbl_tol_hint.setWordWrap(True)
         self.lbl_tol_hint.setProperty("role", "dim")
-        step.body.addWidget(self.lbl_tol_hint)
-        v.addWidget(step)
+        tol_card.body.addWidget(self.lbl_tol_hint)
+        v.addWidget(tol_card)
 
-        params = Card("检测器参数")
+        params = Card("检测参数")
+        params.add_collapse_button(False)
+        self.params_card = params
         self.param_host = QWidget()
         self.param_form = QFormLayout(self.param_host)
         self.param_form.setContentsMargins(0, 0, 0, 0)
@@ -381,11 +432,19 @@ class RecipePage(QWidget):
 
     def _build_validation(self) -> QWidget:
         box = Card("校验报告")
+        self._validation_card = box
+        self.lbl_validation = QLabel("✓ 全部检查通过")
+        self.lbl_validation.setProperty("role", "bodySm")
+        self.lbl_validation.setWordWrap(True)
+        box.body.addWidget(self.lbl_validation)
         self.validation = QPlainTextEdit()
         self.validation.setReadOnly(True)
         self.validation.setMaximumHeight(96)
-        self.validation.setFont(theme.mono_font(11))
-        self.validation.setStyleSheet(f"background:{theme.PANEL};")
+        # 校验信息是中文说明，不能套等宽字体
+        self.validation.setFont(theme.ui_font(theme.TYPE["bodySm"]))
+        self.validation.setStyleSheet(
+            f"background:{theme.PANEL};border:none;")
+        self.validation.setVisible(False)
         box.body.addWidget(self.validation)
         return box
 
@@ -426,7 +485,7 @@ class RecipePage(QWidget):
             self.recipe = None
             self.step_list.clear()
             self._clear_step_form()
-            self.validation.setPlainText("没有配方，请先点「新建」。")
+            self._set_validation_message("没有配方，请先点「新建」。", theme.DIM)
 
     def set_recipe(self, recipe) -> None:
         if recipe is None:
@@ -625,7 +684,7 @@ class RecipePage(QWidget):
         if not st.required:
             tags.append("可选")
         if st.tolerance.enabled:
-            tags.append("容差")
+            tags.append("可延后")
         suffix = ("  " + "/".join(tags)) if tags else ""
         views = getattr(st, "views", None) or []
         if views:
@@ -637,22 +696,53 @@ class RecipePage(QWidget):
 
     def _step_tooltip(self, i: int, st: StepDef) -> str:
         gate = st.gate
+        target_name = ""
+        if self.recipe is not None and gate.after:
+            target = self.recipe.step_by_id(gate.after)
+            target_name = target.action_name() if target else gate.after
+        if gate.mode == "after_step":
+            start_text = f"等「{target_name or '上一步'}」完成后"
+        elif gate.mode == "after_progress":
+            start_text = (f"等「{target_name or '上一步'}」进度达到 "
+                          f"{float(gate.need) * 100:.0f}%")
+        else:
+            start_text = dict(GATE_LABELS).get(str(gate.mode), "未知设置")
+        need = float(st.complete.need)
+        if st.complete.mode in ("coverage", "ratio"):
+            complete_text = (f"{COMPLETE_LABELS.get(st.complete.mode, '未知')}"
+                             f"达到 {need * 100:.0f}%")
+        else:
+            complete_text = (f"{COMPLETE_LABELS.get(st.complete.mode, '未知')}"
+                             f"达到 {need:g}")
         views = [str(v) for v in (getattr(st, "views", None) or []) if str(v)]
         if views:
             view_text = "、".join(views)
         else:
             default = self._default_view_id()
             view_text = f"主相机 {default}" if default else "主相机"
-        lines = [f"id={st.id}",
-                 f"解锁：{gate.mode}" + (f"（{gate.after}）" if gate.after else ""),
-                 f"完成：{st.complete.mode} ≥ {st.complete.need}",
-                 f"ROI：{', '.join(st.roi_refs) or '未指定'}",
-                 f"视角：{view_text}"
-                 f" · 融合 {getattr(st, 'fusion', 'primary')}"]
+        fusion = str(getattr(st, "fusion", "primary") or "primary")
+        lines = [
+            f"第{i}步 · {st.action_name()}",
+            f"开始条件：{start_text}",
+            f"完成条件：{complete_text}",
+            f"检查区域：{'、'.join(st.roi_refs) if st.roi_refs else '未指定'}",
+            f"使用相机：{view_text}",
+        ]
+        if len(views) > 1 or fusion != "primary":
+            lines.append(f"多相机判定：{FUSION_LABELS.get(fusion, fusion)}")
         if st.tolerance.enabled:
-            lines.append(f"容差：+{st.tolerance.grace_s:.0f}s，"
-                         f"截止 {st.tolerance.keep_until or '本轮结束'}，"
-                         f"{st.tolerance.on_expire}")
+            until_name = "本轮结束"
+            if st.tolerance.keep_until and self.recipe is not None:
+                target = self.recipe.step_by_id(st.tolerance.keep_until)
+                until_name = target.action_name() if target else st.tolerance.keep_until
+            expire = ("允许后续继续，之后可补做"
+                      if st.tolerance.on_expire == "continue"
+                      else "继续等待，后续不开始")
+            lines.append(
+                f"允许延后完成：最多晚 {float(st.tolerance.grace_s):.0f} 秒；"
+                f"最晚补做到「{until_name}」；到期后{expire}")
+        if not st.enabled:
+            lines.append("当前已停用")
         return "\n".join(lines)
 
     # ================================================================ 选中/表单
@@ -698,7 +788,7 @@ class RecipePage(QWidget):
         # gate
         gi = self.cb_gate_mode.findData(st.gate.mode)
         if gi < 0:
-            self.cb_gate_mode.addItem(f"未知：{st.gate.mode}", st.gate.mode)
+            self.cb_gate_mode.addItem("（未知设置）", st.gate.mode)
             gi = self.cb_gate_mode.count() - 1
         self.cb_gate_mode.setCurrentIndex(gi)
         self._sync_gate_after(st)
@@ -709,7 +799,7 @@ class RecipePage(QWidget):
         # complete
         ci = self.cb_complete_mode.findData(st.complete.mode)
         if ci < 0:
-            self.cb_complete_mode.addItem(f"未知：{st.complete.mode}", st.complete.mode)
+            self.cb_complete_mode.addItem("（未知设置）", st.complete.mode)
             ci = self.cb_complete_mode.count() - 1
         self.cb_complete_mode.setCurrentIndex(ci)
         self.sp_complete_need.setValue(float(st.complete.need))
@@ -755,7 +845,7 @@ class RecipePage(QWidget):
                     f"{i}. {other.action_name()}", other.id)
             idx = self.cb_gate_after.findData(st.gate.after)
             if idx < 0 and st.gate.after:
-                self.cb_gate_after.addItem(f"⚠ {st.gate.after}", st.gate.after)
+                self.cb_gate_after.addItem("⚠ 原工步已不在列表中", st.gate.after)
                 idx = self.cb_gate_after.count() - 1
             if idx >= 0:
                 self.cb_gate_after.setCurrentIndex(idx)
@@ -773,7 +863,7 @@ class RecipePage(QWidget):
                 self.cb_keep_until.addItem(f"{i}. {other.action_name()}", other.id)
             idx = self.cb_keep_until.findData(st.tolerance.keep_until)
             if idx < 0 and st.tolerance.keep_until:
-                self.cb_keep_until.addItem(f"⚠ {st.tolerance.keep_until}",
+                self.cb_keep_until.addItem("⚠ 原工步已不在列表中",
                                            st.tolerance.keep_until)
                 idx = self.cb_keep_until.count() - 1
             self.cb_keep_until.setCurrentIndex(max(0, idx))
@@ -822,23 +912,22 @@ class RecipePage(QWidget):
         views = [v.strip() for v in self.ed_views.text().split(",")
                  if v.strip()]
         if views:
-            prefix = f"识别视角：{'、'.join(views)}。"
+            prefix = f"使用相机：{'、'.join(views)}。"
         else:
             default = self._default_view_id()
-            prefix = (f"未指定视角 → 按工位主相机 {default} 运行。"
-                      if default else "未指定视角。")
+            prefix = (f"未指定相机，按工位主相机 {default} 运行。"
+                      if default else "未指定相机。")
         fusion = str(self.cb_fusion.currentData() or "primary")
         if fusion in ("items_any", "items_all"):
-            text = ("item 级融合：各视角 ROI 可只包含自己看得见的部位，"
-                    "按“组名:item 名/行列号”合并；四角/焊环建议用这种方式。")
+            text = ("按检测部位合并：每台相机只框自己看得见的部位，"
+                    "系统按同名检测区域自动对齐；四角、焊环建议用这种方式。")
         elif fusion == "all":
-            text = ("所有 assigned 视角都必须完成；各视角 item 集合必须一致，"
-                    "否则校验会报错。只看一部分请改用 items_any/items_all。")
+            text = "所有指定的相机都要看到同一检测部位，缺一台就判未完成。"
         elif fusion in ("any", "quorum"):
-            text = ("工步级融合：各视角应看全同一部位；只看一部分时进度不可比，"
-                    "请改用 items_any/items_all。")
+            text = ("每台相机都要看全同一检测部位；如果各相机只看一部分，"
+                    "请改用「按检测部位合并」。")
         elif fusion == "primary":
-            text = "只用第一个视角判定；主视角失效不会自动换路。"
+            text = "只用第一台相机的结果；主相机失效不会自动切到其他相机。"
         else:
             text = ""
         self.lbl_view_hint.setText(prefix + text)
@@ -949,11 +1038,22 @@ class RecipePage(QWidget):
             widget.setEnabled(on)
         if on:
             self.lbl_tol_hint.setText(
-                "超时后仍放行后续工步；在“补做截止”工步完成前补做成功仍算 OK，"
-                "否则记 NG 并继续整轮检测。超时设为 0 表示本步不阻塞（激活即放行）。")
+                "未完成时也先让后面的步骤继续；在「最晚补做到」的工步完成前"
+                "补做成功仍算合格，否则记不合格并继续整轮检测。"
+                "本步限时设为 0 表示本步不等待、立即放行。")
         else:
             self.lbl_tol_hint.setText(
-                "容差关闭：本步未完成时，后续工步保持等待。")
+                "未启用：这一步没完成时，后面的工步会一直等待。")
+        self._refresh_tol_sub()
+
+    def _refresh_tol_sub(self) -> None:
+        card = getattr(self, "tol_card", None)
+        if card is None:
+            return
+        if self.chk_tol.isChecked():
+            card.set_sub(f"已启用 · 最多晚 {self.sp_grace.value():.0f} 秒")
+        else:
+            card.set_sub("未启用")
 
     def _refresh_current_item(self, st: StepDef) -> None:
         ids = [s.id for s in (self.recipe.steps if self.recipe else [])]
@@ -988,7 +1088,7 @@ class RecipePage(QWidget):
             if spec.get("level") == "advanced":
                 label += "（进阶）"
             if key == injected:
-                label += "（由完成阈值注入）"
+                label += "（由判定值自动带入）"
             widget = None
             if kind == "int":
                 widget = QSpinBox()
@@ -1016,7 +1116,7 @@ class RecipePage(QWidget):
             widget.setToolTip(tip)
             if key == injected:
                 widget.setEnabled(False)
-                widget.setToolTip("这个值由上方「完成判据 / 阈值」注入，改完成阈值即可")
+                widget.setToolTip("这个值由上方「完成条件 / 判定值」自动带入，改判定值即可")
             self._param_widgets[key] = (widget, kind, spec)
             self.param_form.addRow(label, widget)
 
@@ -1133,7 +1233,7 @@ class RecipePage(QWidget):
         self._refresh_step_list(self._selected_id)
         self._mark_dirty()
         self._refresh_validation()
-        self._set_status("顺序已修改（未保存）；依赖已按新顺序重连，Ctrl+Z 可撤销")
+        self._set_status("顺序已修改（未保存）；工步之间的等待关系已自动更新，Ctrl+Z 可撤销")
 
     def _move_step(self, delta: int) -> None:
         if self.recipe is None:
@@ -1169,7 +1269,7 @@ class RecipePage(QWidget):
         self._refresh_step_list(self._selected_id)
         self._mark_dirty()
         self._refresh_validation()
-        self._set_status("已重排为顺序链：每一步等待前一步完成")
+        self._set_status("已改为依次执行：每一步等上一步完成后开始")
 
     def _repair_gates(self) -> None:
         if self.recipe is None:
@@ -1195,7 +1295,7 @@ class RecipePage(QWidget):
         if self.recipe is None:
             return
         labels = [detector_label(k) for k in DETECTOR_SPECS]
-        label, ok = QInputDialog.getItem(self, "新增工步", "检测器类型",
+        label, ok = QInputDialog.getItem(self, "新增工步", "检测方式",
                                          labels, 0, False)
         if not ok:
             return
@@ -1300,7 +1400,8 @@ class RecipePage(QWidget):
         if not self._confirm_discard():
             return
         template, ok = QInputDialog.getItem(
-            self, "新建配方", "模板", ["标准四工步", "空配方"], 0, False)
+            self, "新建配方", "模板",
+            ["标准四工步", "电批批头识别", "空配方"], 0, False)
         if not ok:
             return
         rid, ok = QInputDialog.getText(self, "新建配方", "配方编号", text="RP02")
@@ -1310,8 +1411,10 @@ class RecipePage(QWidget):
         if self.store.load_recipe(rid) is not None:
             QMessageBox.warning(self, "新建配方", f"配方 {rid} 已存在。")
             return
+        default_name = ("电批批头识别" if template == "电批批头识别"
+                        else "电池包装配标准工序")
         name, ok = QInputDialog.getText(self, "新建配方", "配方名称",
-                                        text="电池包装配标准工序")
+                                        text=default_name)
         if not ok:
             return
         if template == "标准四工步":
@@ -1321,6 +1424,19 @@ class RecipePage(QWidget):
             recipe.name = name.strip() or recipe.name
             recipe.revision = 1
             recipe.status = "draft"
+        elif template == "电批批头识别":
+            recipe = Recipe(
+                id=rid, name=name.strip() or "电批批头识别", version="1.0",
+                revision=1, status="draft",
+                description="用六棱台帽图码识别电批批头位置",
+                steps=[StepDef(
+                    id="s1", name="电批批头定位", action="电批批头定位",
+                    phase="定位", detector="marker_tip", roi_refs=[],
+                    params=default_params("marker_tip"),
+                    gate=GateRule(mode="at_start"),
+                    complete=CompleteRule(mode="threshold", need=1.0),
+                    tolerance=ToleranceRule(enabled=False),
+                    timeout_s=120.0)])
         else:
             recipe = Recipe(id=rid, name=name.strip() or rid, version="1.0",
                             revision=1, status="draft", steps=[])
@@ -1679,16 +1795,40 @@ class RecipePage(QWidget):
                 primary = ""
         return validate_recipe(self.recipe, calib, primary_view_id=primary)
 
+    def _set_validation_message(self, text: str, color: str) -> None:
+        self.lbl_validation.setText(text)
+        self.lbl_validation.setStyleSheet(f"color:{color};")
+        self.validation.clear()
+        self.validation.setVisible(False)
+
     def _refresh_validation(self) -> None:
         issues = self._validate()
         if not issues:
-            self.validation.setPlainText("全部检查通过。")
+            self.lbl_validation.setText("✓ 全部检查通过")
+            self.lbl_validation.setStyleSheet(f"color:{theme.DONE};")
+            self.validation.clear()
+            self.validation.setVisible(False)
+            self._validation_card.set_sub("")
             return
+        errors = sum(1 for i in issues if i.level == "error")
+        warns = len(issues) - errors
+        parts = []
+        if errors:
+            parts.append(f"{errors} 个错误")
+        if warns:
+            parts.append(f"{warns} 个警告")
+        self.lbl_validation.setText("发现 " + "、".join(parts) + "，请处理：")
+        self.lbl_validation.setStyleSheet(
+            f"color:{theme.PENDING if errors else theme.WARN}; font-weight:600;")
         lines = []
         for issue in issues:
             mark = "✕" if issue.level == "error" else "!"
             lines.append(f"{mark} {issue}")
         self.validation.setPlainText("\n".join(lines[:40]))
+        self.validation.setVisible(True)
+        self._validation_card.set_sub(
+            f"{errors} 错 · {warns} 警" if errors and warns
+            else (f"{errors} 个错误" if errors else f"{warns} 个警告"))
 
     def _mark_dirty(self) -> None:
         self._dirty = True
