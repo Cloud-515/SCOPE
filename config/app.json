@@ -78,8 +78,8 @@
     },
     "diag": {
       "enabled": true,
-      "fps": 30.0,
-      "scale": 0.5,
+      "fps": 15.0,
+      "scale": 0.4,
       "codec": "libx264",
       "crf": 24,
       "preset": "ultrafast",

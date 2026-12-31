@@ -168,6 +168,61 @@ def test_single_marker_degraded_pose() -> None:
     print(f"  single-marker degraded pose OK (tip err {err:.2f}px)")
 
 
+def test_tip_filter_smoothing() -> None:
+    loc = make_localizer()
+    # 静止噪声：自适应小残差强平滑，输出抖动显著小于输入
+    rng = np.random.default_rng(3)
+    raw = np.stack([500.0 + rng.normal(0, 3.0, 120),
+                    600.0 + rng.normal(0, 3.0, 120)], axis=1)
+    out = np.array([loc._filter_tip(p) for p in raw])
+    assert np.std(out[20:, 0]) < np.std(raw[20:, 0]) * 0.6, \
+        (np.std(out[20:, 0]), np.std(raw[20:, 0]))
+    # 匀速快移：自适应大残差提高增益，不能拖尾
+    loc2 = make_localizer()
+    outs = []
+    for k in range(30):
+        outs.append(loc2._filter_tip((300.0 + 20.0 * k, 400.0)))
+    err = abs(outs[-1][0] - (300.0 + 20.0 * 29))
+    assert err < 40.0, f"ramp lag {err:.1f}px"
+    # 降级/预测帧禁止硬重置：500px 跳变不会一帧拍过去
+    loc3 = make_localizer()
+    loc3._filter_tip((100.0, 100.0))
+    loc3._filter_tip((101.0, 100.0))
+    got = loc3._filter_tip((600.0, 100.0), smooth=0.45, allow_reset=False)
+    assert 101.0 < got[0] < 250.0, got
+    print("  adaptive tip filter smoothing/ramp/no-reset OK")
+
+
+def test_single_marker_outlier_rejected() -> None:
+    loc = make_localizer()
+    board = loc._board
+    intr = Intrinsics.approximate(2448, 2048, 60.0)
+    Rt = cv2.Rodrigues(np.array([0.3, 0.2, 0.1]))[0] @ _rot_x(180.0)
+    tt = np.array([0.0, 0.0, 1200.0])
+    loc._remember_board_pose(cv2.Rodrigues(Rt)[0], tt, Rt,
+                             now=time.monotonic())
+    # 单码角点来自横向偏移 50mm 的位姿：在 mm 容差内但像素跳变 >80px，
+    # 应被像素空间门控拒绝，交给预测帧桥接而不是输出跳点
+    t_bad = tt + np.array([50.0, 0.0, 0.0])
+    definition = board.find(0)
+    img, _ = cv2.projectPoints(
+        np.asarray(definition.corners_mm, np.float32),
+        cv2.Rodrigues(Rt)[0], t_bad.reshape(3, 1), intr.matrix(), intr.dist())
+    img = img.reshape(4, 2).astype(np.float32)
+    edges = [float(np.linalg.norm(img[(i + 1) % 4] - img[i]))
+             for i in range(4)]
+    from scope.marker_tool import DetectedMarker
+    marker = DetectedMarker(
+        id=0, corners=img, edge_avg_px=float(np.mean(edges)),
+        edge_min_px=float(min(edges)), edge_max_px=float(max(edges)),
+        center=(float(img[:, 0].mean()), float(img[:, 1].mean())))
+    pose = loc._pose_board_single(
+        marker, board, intr, visible={0: marker}, unknown=[], rejected=[])
+    assert pose is None, "single-marker pixel outlier must be rejected"
+    assert "偏离预测" in loc._last_reason_extra, loc._last_reason_extra
+    print("  single-marker pixel outlier gate OK")
+
+
 def test_predicted_not_count_for_step_done() -> None:
     step = SimpleNamespace(
         id="s1", detector="marker_tip",
@@ -224,6 +279,8 @@ def main() -> int:
     test_fast_flip_continuity()
     test_hold_prediction_bridge()
     test_single_marker_degraded_pose()
+    test_tip_filter_smoothing()
+    test_single_marker_outlier_rejected()
     test_predicted_not_count_for_step_done()
     test_st01_config()
     print("test_marker_prediction OK")

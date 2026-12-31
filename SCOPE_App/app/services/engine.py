@@ -1235,7 +1235,12 @@ class DetectEngine(QThread):
                         f"相机 {vid} 取流中断 {elapsed:.1f}s，已重启取流，"
                         "等待画面…")
                 except Exception as exc:              # noqa: BLE001
-                    self.logLine.emit(f"相机 {vid} 重启取流失败：{exc}")
+                    # 重启取流本身失败（例如 USB 写错误 0x80000301）时，
+                    # 旧句柄多半已不可复用：不要空等 2s 的 reopen_after，
+                    # 下一轮直接整机重开，缩短断流/启动空窗。
+                    self.logLine.emit(
+                        f"相机 {vid} 重启取流失败：{exc}，立即重新打开相机…")
+                    st["stage_t"] = now - reopen_after
             else:
                 self.logLine.emit(
                     f"相机 {vid} 取流中断 {elapsed:.1f}s，正在重新打开相机…")

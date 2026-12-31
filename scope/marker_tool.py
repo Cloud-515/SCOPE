@@ -2143,8 +2143,10 @@ class MarkerToolLocalizer:
                 self._last_search_gray, pose=pose)
 
         # ---- input_scale 下 tip_px 需要还原到原始帧
-        tip = self._filter_tip((float(pose.tip_px[0]) * inv,
-                                float(pose.tip_px[1]) * inv))
+        tip = self._filter_tip(
+            (float(pose.tip_px[0]) * inv, float(pose.tip_px[1]) * inv),
+            smooth=0.45 if pose.degraded else 1.0,
+            allow_reset=not pose.degraded)
         axis = self._filter_axis(pose.axis_px)
         was_tracked = bool(markers) and all(
             getattr(m, "is_tracked", False) for m in markers)
@@ -2261,8 +2263,12 @@ class MarkerToolLocalizer:
                                     float(tip_w[1]) * inv)
                         if (math.isfinite(cand_tip[0])
                                 and math.isfinite(cand_tip[1])):
-                            tip_px = cand_tip
-                            axis_px = (float(axis_p[0]), float(axis_p[1]))
+                            # 预测输出同样过尖端滤波器，和上一帧滤波状态衔接，
+                            # 避免 normal↔predicted 切换时直接跳一截。
+                            tip_px = self._filter_tip(
+                                cand_tip, smooth=0.65, allow_reset=False)
+                            axis_px = self._filter_axis(
+                                (float(axis_p[0]), float(axis_p[1])))
                             predicted = True
                             base_box = self._last_track_box_work
                             base_org = self._last_origin_work
@@ -2339,8 +2345,12 @@ class MarkerToolLocalizer:
         if min_edge_px is None:
             return self._fallback if relaxed else self._backend
         max_dim = max(int(gray.shape[0]), int(gray.shape[1]), 1)
+        # 候选轮廓预筛略宽于接受判定：按约 1.13×min_edge 估算最小打码边长
+        # （min_edge=15 → 约 17px，方形码周长约 4×17=68px，阈值 3.4×15=51px，
+        # 仍留 25% 余量），这样 15~16px 可解标记不会漏，同时把更小的噪声
+        # 轮廓挡在解码之前，避免缩小 min_edge 后候选数暴涨拖慢检测。
         rate = min(1.0, max(0.01,
-                            3.0 * float(min_edge_px) / float(max_dim)))
+                            3.4 * float(min_edge_px) / float(max_dim)))
         key = (bool(relaxed), round(rate, 4))
         cache = getattr(self, "_backend_cache", None)
         if cache is None:
@@ -2873,11 +2883,13 @@ class MarkerToolLocalizer:
             return [m for m in markers if self._board.find(int(m.id)) is not None]
         return [m for m in markers if int(m.id) == self.target_id]
 
-    def _filter_tip(self, tip):
-        """尖端 alpha-β 滤波：匀速运动不滞后，单帧噪声尖峰被压低。
+    def _filter_tip(self, tip, *, smooth: float = 1.0,
+                    allow_reset: bool = True):
+        """尖端 alpha-β 滤波：自适应增益抑制手抖，同时快速跟上真实运动。
 
-        alpha/beta 越大越跟手、越小越稳。前两帧用实测速度初始化，
-        所以工具突然开始移动也不会拖尾。
+        alpha/beta 越大越跟手、越小越稳。残差小（<4px）按噪声压低增益，
+        残差大（>~32px）按真实运动提高增益；降级/预测帧可用 smooth<1 与
+        allow_reset=False 限制单帧修正幅度，避免单码/预测切换时尖端跳变。
         """
         z = np.asarray(tip, np.float64).reshape(2)
         if self.tip_filter_alpha >= 0.999:
@@ -2894,13 +2906,25 @@ class MarkerToolLocalizer:
             return (float(z[0]), float(z[1]))
         pred = self._filt_p + self._filt_v
         res = z - pred
-        if float(np.linalg.norm(res)) > self.tip_jump_reset_px:
-            # 重捕获/瞬移：直接接受测量，别让旧速度拖尾
-            self._filt_p = z.copy()
-            self._filt_v = np.zeros(2, np.float64)
-            return (float(z[0]), float(z[1]))
-        self._filt_p = pred + float(self.tip_filter_alpha) * res
-        self._filt_v = self._filt_v + float(self.tip_filter_beta) * res
+        r = float(np.linalg.norm(res))
+        if r > self.tip_jump_reset_px:
+            if allow_reset and smooth >= 0.99:
+                # 重捕获/瞬移：直接接受测量，别让旧速度拖尾
+                self._filt_p = z.copy()
+                self._filt_v = np.zeros(2, np.float64)
+                return (float(z[0]), float(z[1]))
+            # 降级/预测帧不做硬重置：限幅后慢慢靠拢，避免单帧大跳
+            res = res * (self.tip_jump_reset_px / max(r, 1e-9)) * 0.5
+            r = float(np.linalg.norm(res))
+        # 残差 4px 以下按噪声强平滑，32px 以上按真实运动快速跟随
+        adapt = min(1.0, max(0.0, (r - 4.0) / 28.0))
+        scale = max(0.05, float(smooth))
+        alpha = float(self.tip_filter_alpha) * scale * (0.55 + 0.75 * adapt)
+        beta = float(self.tip_filter_beta) * scale * (0.45 + 1.2 * adapt)
+        alpha = min(0.95, max(0.02, alpha))
+        beta = min(0.5, max(0.005, beta))
+        self._filt_p = pred + alpha * res
+        self._filt_v = self._filt_v + beta * res
         return (float(self._filt_p[0]), float(self._filt_p[1]))
 
     def _filter_axis(self, axis):
@@ -3209,6 +3233,23 @@ class MarkerToolLocalizer:
         if best is None:
             return None
         _score, rvec, tvec, rotation, rms = best
+        # 像素空间再校验：单码深度/倾角噪声较大，若投影尖端相对预测轨迹
+        # 偏离过大（常见 100~200px 跳变），宁可让预测帧桥接也不要输出跳点。
+        try:
+            rv_prev = cv2.Rodrigues(prev_R)[0]
+            _op, tip_prev, _ap = self._project_pose_metrics(
+                rv_prev, prev_t, prev_R, intr)
+            _oc, tip_cur, _ac = self._project_pose_metrics(
+                rvec, tvec, rotation, intr)
+            jump_px = float(np.linalg.norm(
+                np.asarray(tip_cur) - np.asarray(tip_prev)))
+            tol_px = max(55.0, 25.0 + 700.0 * dt_last)
+            if jump_px > tol_px:
+                self._last_reason_extra = (
+                    f"单码位姿偏离预测 {jump_px:.0f}px > {tol_px:.0f}px，已拒绝")
+                return None
+        except Exception:                             # noqa: BLE001
+            pass
         # 单码候选已经在上面按预测位姿/法线/重投影筛过分支，不再套二次
         # 待确认门控（否则单码重建期每帧都进 pending 反而连不上）；
         # 速度用低权重更新，避免单码深度噪声带抖主状态。

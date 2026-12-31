@@ -176,6 +176,18 @@ def test_engine_watchdog_ladder() -> None:
     assert engine._live_read_timeout(view) is None
     view.is_live = False
     assert engine._live_read_timeout(view) is None
+    # 重启取流本身失败时不再等 2s reopen_after，下一轮立即整机重开
+    pipe2 = FakePipe()
+    bad_cap = SimpleNamespace(is_hik=True,
+                              restart_stream=lambda: (_ for _ in ()).throw(
+                                  RuntimeError("StartGrabbing 0x80000301")))
+    pipe2.views["CAM1"].pipe.cap = bad_cap
+    engine._reset_live_rec(pipe2)
+    engine._handle_live_failure(pipe2, "CAM1", 200.0)
+    engine._handle_live_failure(pipe2, "CAM1", 201.0)
+    assert any("立即重新打开相机" in s for s in logs), logs
+    engine._handle_live_failure(pipe2, "CAM1", 201.3)
+    assert pipe2.reopen_calls == 1, pipe2.reopen_calls
     app.processEvents()
     print("  engine watchdog ladder OK")
 

@@ -176,10 +176,10 @@ class MainWindow(QMainWindow):
 
         self._ui_timer = QTimer(self)
         # Windows 默认计时器粒度 15.6ms：33ms 粗计时器会被抬到 ~47ms（21Hz），
-        # 界面永远追不上 30fps 相机（实测 30% 快照积压）。PreciseTimer 才能稳定 30ms。
+        # 界面永远追不上 30fps 相机（实测 30% 快照积压）。PreciseTimer 才能稳定 25ms。
         self._ui_timer.setTimerType(Qt.PreciseTimer)
         self._ui_timer.timeout.connect(self._tick)
-        self._ui_timer.start(30)                     # ~33 Hz 刷新
+        self._ui_timer.start(25)                     # 40Hz 取最新快照（引擎 30~34fps）
         self._reload_timer = QTimer(self)
         self._reload_timer.timeout.connect(self._check_hot_reload)
         self._reload_timer.start(2000)
